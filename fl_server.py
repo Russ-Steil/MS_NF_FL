@@ -1,61 +1,45 @@
 #!/usr/bin/env python3
 """
-Federated server for the MS classifier. No flwr.
+Flower ServerApp for the MS classifier.
 
-The backbone (resnet or retfound) comes from the run-config and is handed to
-every client at /join along with the reference state_dict layout, so all three
-processes build the same model.
+Launched by `flwr run` (see run_trial.sh) on the SuperLink started by
+run_server.py. The backbone (resnet or retfound) comes from the run-config and
+is sent to every site in each message along with the reference state_dict
+layout, so all three processes build the same model.
 
-Architecture: a single HTTPS port. Clients pull the global weights, train
-locally, and push weights plus scalar metrics back. Nothing inbound is needed
-at the client sites, which is what makes a SLURM compute node workable.
+Flow (unchanged from the pre-Flower version):
+    1. wait until min-nodes sites have joined: each new SuperNode gets a
+       query.join, builds the model, checks its layout against ours, and
+       replies with its token and class counts
+    2. set the common per-class train cap and val size from those counts
+    3. DEBUG ROUND: the global (RETFound) weights make debug-round-trips full
+       round trips to every site, SHA-256 verified both ways and timed
+    4. num-server-rounds x (train -> FedAvg -> evaluate), with the same
+       TensorBoard / CSV / checkpoint outputs as before
 
-Transport security: every connection is TLS (1.2 minimum), configured by
-tls-cert / tls-key in [tool.fl.server]; there is no plain-HTTP mode. Clients
-verify the server certificate against their --ca-cert. Setting tls-client-ca
-additionally requires a client certificate (mutual TLS). The bearer tokens
-stay on as a second factor.
+Design note: the server never receives per-sample labels or probabilities.
+Each client reports only scalar summaries of its own data (loss, accuracy,
+AUC, n). The server aggregates those into weighted global scalars and keeps
+them broken out per site. All AUCs are computed locally by each client on its
+own validation set — there is no pooled/global ROC.
 
-Design note (unchanged from the flwr version): the server never receives
-per-sample labels or probabilities. Each client reports only scalar summaries
-of its own data (loss, accuracy, AUC, n). The server aggregates those into
-weighted global scalars and additionally keeps them broken out per site. All
-AUCs are computed locally by each client on its own validation set — there is
-no pooled/global ROC.
-
-Failure policy: the first fit or evaluate failure, any client that drops for
-longer than the heartbeat timeout, and any round that returns fewer results
-than min-nodes, aborts the whole run. The reason names the site and is written
-to failure.log and final_metrics.json before the process exits non-zero.
-
-Endpoints (all require Authorization: Bearer <site token>):
-    POST /join       register, optional X-FL-Meta {train_class_counts,
-                     val_class_counts};
-                     returns run identity, the model spec and the reference
-                     manifest
-    GET  /status     phase, round, config for this round, submitted flag
-    GET  /params     current global weights as npz
-    POST /fit        npz body + X-FL-Meta {round, num_examples, metrics}
-    POST /evaluate   X-FL-Meta {round, loss, num_examples, metrics}
-    POST /abort      X-FL-Meta {phase, round, message}
+Failure policy: the first client error, any round that returns fewer results
+than min-nodes, a round timeout, and any site that stays offline (no SuperNode
+heartbeat reaching the SuperLink) for longer than heartbeat-timeout-s aborts the
+whole run. Every offline/online transition is logged the moment it is seen.
+The reason names the site and is written to failure.log and final_metrics.json.
 """
-import argparse
 import csv
 import json
 import logging
 import os
 import platform
-import shlex
-import ssl
 import sys
-import threading
 import time
 import traceback
 from collections import OrderedDict
 from datetime import datetime
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import urlparse
 
 import numpy as np
 import torch
@@ -63,16 +47,16 @@ import matplotlib
 matplotlib.use("Agg")
 from torch.utils.tensorboard import SummaryWriter
 
-try:
-    import tomllib
-except ModuleNotFoundError:  # python < 3.11
-    import tomli as tomllib
+import tomllib
+
+from flwr.app import ConfigRecord, Context, Message, RecordDict
+from flwr.serverapp import Grid, ServerApp
 
 from fl_common import (
-    BOLD, CYAN, DIM, GREEN, MAX_BODY_BYTES, META_HEADER, RED, RESET, WIRE_VERSION,
-    YELLOW, deserialize_params, fedavg, manifest_of, now_hms, now_iso, paint,
-    serialize_params,
+    BOLD, CYAN, DIM, GREEN, RED, RESET, YELLOW, digest, fedavg, from_record,
+    manifest_of, nbytes, now_hms, now_iso, paint, to_record,
 )
+from fl_client import xor_params
 from model import (BACKBONES, RETFOUND_INPUT_HW, build_model,
                    encoder_fingerprint)
 from train import plot_auc_curves, plot_loss_curves
@@ -83,14 +67,15 @@ TB_ROOT = Path("/data/russ/MS_NF_FL/runs/fl_server")
 POS_LABEL_NAME = "MS"
 NEG_LABEL_NAME = "CTRL"
 DEFAULT_ROUND_TIMEOUT_S = 7200.0
-DEFAULT_HEARTBEAT_TIMEOUT_S = 60.0
-DEFAULT_HOST = "0.0.0.0"
-DEFAULT_PORT = 9092
-# a client that connects and never finishes the TLS handshake is dropped after this
-TLS_HANDSHAKE_TIMEOUT_S = 30.0
+DEFAULT_HEARTBEAT_TIMEOUT_S = 300.0
+POLL_S = 1.0
+WAITING_NOTE_EVERY_S = 600.0
+FINISH_WAIT_S = 60.0
 # ----------------
 
 _LOGGER = logging.getLogger("ms_server")
+
+app = ServerApp()
 
 
 class RunAborted(RuntimeError):
@@ -134,6 +119,16 @@ def weighted_scalar(pairs, key):
 
 def fmt(x, nd=4):
     return f"{x:.{nd}f}" if x == x else "nan"
+
+
+class SiteNames:
+    """Display names for the configured sites."""
+
+    def __init__(self, sites_cfg):
+        self.display = {sid: str(e["display-name"]) for sid, e in sites_cfg.items()}
+
+    def name(self, site_id):
+        return self.display.get(site_id, site_id)
 
 
 def train_cap_from_counts(site_counts, participants, registry):
@@ -180,26 +175,8 @@ def val_cap_from_counts(site_val_counts, participants, registry):
 
 # ---------------------------------------------------------------- config
 
-def parse_run_overrides(text):
-    """Same string syntax flwr used: "lr=0.001 batch-size=8 trial-tag='x'"."""
-    out = {}
-    if not text:
-        return out
-    for tok in shlex.split(text):
-        if "=" not in tok:
-            raise ValueError(f"malformed --run-config entry: {tok!r}")
-        k, v = tok.split("=", 1)
-        out[k.strip()] = v.strip().strip("'\"")
-    return out
-
-
 def as_bool(value, key):
-    """Coerce a run-config value to bool.
-
-    Overrides arrive from --run-config as strings, so bool("false") is True and
-    a flag typed on the command line would do the opposite of what it says.
-    Values read straight from pyproject.toml are already real bools.
-    """
+    """Coerce a run-config value to bool (overrides may arrive as strings)."""
     if isinstance(value, bool):
         return value
     text = str(value).strip().lower()
@@ -212,454 +189,39 @@ def as_bool(value, key):
     )
 
 
-def load_config(pyproject_path, overrides_text):
-    with open(pyproject_path, "rb") as f:
-        doc = tomllib.load(f)
-
-    try:
-        rc = dict(doc["tool"]["fl"]["config"])
-    except KeyError:
-        raise SystemExit(
-            f"{pyproject_path}: missing [tool.fl.config] section"
-        )
-
-    rc.update(parse_run_overrides(overrides_text))
-
-    fl = doc.get("tool", {}).get("fl", {})
-    server_cfg = dict(fl.get("server", {}))
-    sites_cfg = dict(fl.get("sites", {}))
-
-    if not sites_cfg:
-        raise SystemExit(
-            f"{pyproject_path}: missing [tool.fl.sites.<id>] sections. Each site "
-            f"needs display-name and token."
-        )
-    for sid, entry in sites_cfg.items():
+def split_run_config(run_config):
+    """
+    Flower hands the [tool.flwr.app.config] table over flattened, so the site
+    table arrives as 'sites.ucd.display-name' etc. Returns (rc, sites_cfg).
+    """
+    rc, sites = {}, {}
+    for k, v in dict(run_config).items():
+        if k.startswith("sites."):
+            _, sid, field = k.split(".", 2)
+            sites.setdefault(sid, {})[field] = v
+        elif k == "sites" and isinstance(v, dict):
+            for sid, entry in v.items():
+                sites.setdefault(sid, {}).update(entry)
+        else:
+            rc[k] = v
+    if not sites:
+        raise SystemExit("run-config has no sites.<id>.display-name / token entries")
+    for sid, entry in sites.items():
         for field in ("display-name", "token"):
             if field not in entry:
-                raise SystemExit(
-                    f"{pyproject_path}: [tool.fl.sites.{sid}] is missing '{field}'"
-                )
-
-    return rc, server_cfg, sites_cfg
+                raise SystemExit(f"run-config sites.{sid} is missing '{field}'")
+    return rc, sites
 
 
-# ---------------------------------------------------------------- registry
-
-class SiteRegistry:
-    """Connection state and liveness for the named sites."""
-
-    def __init__(self, sites_cfg, heartbeat_timeout):
-        self.heartbeat_timeout = float(heartbeat_timeout)
-        self.lock = threading.RLock()
-        self.display = {}
-        self.token_to_site = {}
-        self.state = {}
-        for sid, entry in sites_cfg.items():
-            self.display[sid] = str(entry["display-name"])
-            self.token_to_site[str(entry["token"])] = sid
-            self.state[sid] = {
-                "connected": False,
-                "last_seen": 0.0,
-                "joined_at": None,
-            }
-
-    def site_ids(self):
-        return list(self.display.keys())
-
-    def name(self, site_id):
-        return self.display.get(site_id, site_id)
-
-    def authenticate(self, header_value):
-        if not header_value:
-            return None
-        parts = header_value.split()
-        token = parts[-1] if parts else ""
-        return self.token_to_site.get(token)
-
-    def touch(self, site_id):
-        """Record liveness. Announces a (re)connection in green."""
-        with self.lock:
-            st = self.state[site_id]
-            st["last_seen"] = time.time()
-            if not st["connected"]:
-                st["connected"] = True
-                st["joined_at"] = now_hms()
-                event(f"{self.name(site_id)} is connected as of {st['joined_at']}", GREEN)
-
-    def mark_disconnected(self, site_id, reason):
-        with self.lock:
-            st = self.state[site_id]
-            if not st["connected"]:
-                return False
-            st["connected"] = False
-            event(f"{self.name(site_id)} disconnected as of {now_hms()}", RED)
-            print(paint(f"    reason: {reason}", DIM), flush=True)
-            _LOGGER.info(f"    reason: {reason}")
-            return True
-
-    def connected(self):
-        with self.lock:
-            return {s for s, st in self.state.items() if st["connected"]}
-
-    def sweep(self):
-        """Returns [(site_id, reason), ...] for sites that just went silent."""
-        dropped = []
-        now = time.time()
-        with self.lock:
-            for sid, st in self.state.items():
-                if not st["connected"]:
-                    continue
-                silence = now - st["last_seen"]
-                if silence > self.heartbeat_timeout:
-                    reason = (
-                        f"no heartbeat for {silence:.0f}s "
-                        f"(timeout {self.heartbeat_timeout:.0f}s)"
-                    )
-                    self.mark_disconnected(sid, reason)
-                    dropped.append((sid, reason))
-        return dropped
-
-
-# ---------------------------------------------------------------- run state
-
-class Run:
-    """Shared state between the HTTP handlers and the orchestrator thread."""
-
-    def __init__(self, registry, reference_params, num_rounds, model_spec=None):
-        self.registry = registry
-        self.reference = reference_params
-        self.manifest = manifest_of(reference_params)
-        self.num_rounds = int(num_rounds)
-        # describes the architecture the clients must build to match the
-        # reference state_dict; handed out at /join
-        self.model_spec = dict(model_spec or {})
-
-        self.cv = threading.Condition()
-        self.phase = "waiting"          # waiting | fit | evaluate | done | aborted
-        self.round = 0
-        self.config = {}
-        self.params_blob = serialize_params(reference_params)
-        self.global_params = reference_params
-
-        self.fit_results = {}           # site -> (n, params, metrics)
-        self.eval_results = {}          # site -> (loss, n, metrics)
-        self.site_counts = {}           # site -> {class index: train count}
-        self.site_val_counts = {}       # site -> {class index: val count}
-        self.participants = set()
-        self.abort_reasons = None
-
-    # -- mutation helpers, all under the condition --
-
-    def set_params(self, params):
-        # Serialize outside the lock: at ViT-L size this takes ~1s, and holding
-        # cv through it stalls every /status heartbeat in flight.
-        blob = serialize_params(params)
-        with self.cv:
-            self.global_params = params
-            self.params_blob = blob
-
-    def begin_phase(self, phase, server_round, config):
-        with self.cv:
-            self.phase = phase
-            self.round = int(server_round)
-            self.config = dict(config)
-            if phase == "fit":
-                self.fit_results = {}
-            elif phase == "evaluate":
-                self.eval_results = {}
-            self.cv.notify_all()
-
-    def finish(self, phase):
-        with self.cv:
-            self.phase = phase
-            self.cv.notify_all()
-
-    def abort(self, reasons):
-        with self.cv:
-            if self.abort_reasons is None:
-                self.abort_reasons = list(reasons)
-                self.phase = "aborted"
-            self.cv.notify_all()
-
-    def submitted(self, site_id):
-        with self.cv:
-            if self.phase == "fit":
-                return site_id in self.fit_results
-            if self.phase == "evaluate":
-                return site_id in self.eval_results
-            return False
-
-    def snapshot(self, site_id):
-        with self.cv:
-            return {
-                "phase": self.phase,
-                "round": self.round,
-                "num_rounds": self.num_rounds,
-                "config": dict(self.config),
-                "submitted": self.submitted(site_id),
-            }
-
-
-# ---------------------------------------------------------------- http
-
-class Handler(BaseHTTPRequestHandler):
-    protocol_version = "HTTP/1.1"
-    RUN = None  # set in main()
-
-    # quiet the default per-request stderr spam
-    def log_message(self, fmt_str, *args):
-        _LOGGER.debug("[http] " + (fmt_str % args))
-
-    # ---- helpers ----
-
-    def _auth(self):
-        run = self.RUN
-        site = run.registry.authenticate(self.headers.get("Authorization"))
-        if site is None:
-            self._json(401, {"error": "unknown or missing site token"})
-            return None
-        run.registry.touch(site)
-        return site
-
-    def _body(self):
-        length = int(self.headers.get("Content-Length") or 0)
-        if length > MAX_BODY_BYTES:
-            raise ValueError(f"body of {length} bytes exceeds cap {MAX_BODY_BYTES}")
-        remaining = length
-        chunks = []
-        while remaining > 0:
-            chunk = self.rfile.read(min(remaining, 1 << 20))
-            if not chunk:
-                break
-            chunks.append(chunk)
-            remaining -= len(chunk)
-        return b"".join(chunks)
-
-    def _meta(self):
-        raw = self.headers.get(META_HEADER)
-        if not raw:
-            raise ValueError(f"missing {META_HEADER} header")
-        return json.loads(raw)
-
-    def _json(self, code, payload):
-        blob = json.dumps(payload).encode("utf-8")
-        self.send_response(code)
-        self.send_header("Content-Type", "application/json")
-        self.send_header("Content-Length", str(len(blob)))
-        self.end_headers()
-        self.wfile.write(blob)
-
-    def _binary(self, code, blob):
-        self.send_response(code)
-        self.send_header("Content-Type", "application/octet-stream")
-        self.send_header("Content-Length", str(len(blob)))
-        self.end_headers()
-        self.wfile.write(blob)
-
-    # ---- routes ----
-
-    def do_GET(self):
-        run = self.RUN
-        path = urlparse(self.path).path
-        site = self._auth()
-        if site is None:
-            return
-
-        try:
-            if path == "/status":
-                self._json(200, run.snapshot(site))
-            elif path == "/params":
-                with run.cv:
-                    blob = run.params_blob
-                self._binary(200, blob)
-            else:
-                self._json(404, {"error": f"no such endpoint: {path}"})
-        except Exception as exc:
-            # A client that drops mid-transfer raises BrokenPipeError here. At
-            # ViT-L size that is a 1.2 GB window, so log it rather than letting
-            # the handler dump a traceback to stderr.
-            log(f"{run.registry.name(site)} GET {path} failed: "
-                f"{type(exc).__name__}: {exc}")
-
-    def do_POST(self):
-        run = self.RUN
-        path = urlparse(self.path).path
-        site = self._auth()
-        if site is None:
-            return
-
-        try:
-            if path == "/join":
-                # tolerated when absent: a client that predates the train cap
-                # still joins, it just leaves the run uncapped
-                raw = self.headers.get(META_HEADER)
-                counts = (json.loads(raw) if raw else {}).get("train_class_counts")
-                if counts:
-                    counts = {int(k): int(v) for k, v in counts.items()}
-                    with run.cv:
-                        run.site_counts[site] = counts
-                    log(f"{run.registry.name(site)} reports train class counts {counts}")
-                else:
-                    log(f"{run.registry.name(site)} joined without train class counts")
-                val_counts = (json.loads(raw) if raw else {}).get("val_class_counts")
-                if val_counts:
-                    val_counts = {int(k): int(v) for k, v in val_counts.items()}
-                    with run.cv:
-                        run.site_val_counts[site] = val_counts
-                    log(f"{run.registry.name(site)} reports val class counts {val_counts}")
-                else:
-                    log(f"{run.registry.name(site)} joined without val class counts")
-
-                payload = {
-                    "site_id": site,
-                    "display_name": run.registry.name(site),
-                    "num_rounds": run.num_rounds,
-                    "wire_version": WIRE_VERSION,
-                    # the client builds its model from this, so both sides end
-                    # up with byte-identical state_dict key order
-                    "manifest": run.manifest,
-                }
-                payload.update(run.model_spec)
-                self._json(200, payload)
-
-            elif path == "/fit":
-                meta = self._meta()
-                blob = self._body()
-                # Check the round before deserializing: a stale submission would
-                # otherwise cost a full ViT-L decode (~1s, ~3.6 GB) to be thrown
-                # away.
-                with run.cv:
-                    stale = int(meta["round"]) != run.round or run.phase != "fit"
-                if stale:
-                    self._json(409, {"error": "stale round or phase"})
-                    return
-
-                params = deserialize_params(blob, expect=run.manifest)
-                del blob
-                with run.cv:
-                    if int(meta["round"]) != run.round or run.phase != "fit":
-                        self._json(409, {"error": "stale round or phase"})
-                        return
-                    run.fit_results[site] = (
-                        int(meta["num_examples"]), params, dict(meta.get("metrics", {}))
-                    )
-                    run.cv.notify_all()
-                self._json(200, {"ok": True})
-
-            elif path == "/evaluate":
-                meta = self._meta()
-                self._body()
-                with run.cv:
-                    if int(meta["round"]) != run.round or run.phase != "evaluate":
-                        self._json(409, {"error": "stale round or phase"})
-                        return
-                    run.eval_results[site] = (
-                        float(meta["loss"]), int(meta["num_examples"]),
-                        dict(meta.get("metrics", {})),
-                    )
-                    run.cv.notify_all()
-                self._json(200, {"ok": True})
-
-            elif path == "/abort":
-                meta = self._meta()
-                self._body()
-                name = run.registry.name(site)
-                reason = (
-                    f"{name} reported a failure in {meta.get('phase')} at round "
-                    f"{meta.get('round')}: {meta.get('message')}"
-                )
-                run.registry.mark_disconnected(site, "client reported a fatal error")
-                run.abort([reason])
-                self._json(200, {"ok": True})
-
-            else:
-                self._json(404, {"error": f"no such endpoint: {path}"})
-
-        except Exception as exc:
-            name = run.registry.name(site)
-            detail = f"{name} sent a malformed request to {path}: {type(exc).__name__}: {exc}"
-            log(detail)
-            self._json(400, {"error": detail})
-
-
-# ---------------------------------------------------------------- tls
-
-def _config_path(value, base_dir):
-    """Relative paths in pyproject.toml resolve against the file's own directory."""
-    p = Path(str(value)).expanduser()
-    return p if p.is_absolute() else Path(base_dir) / p
-
-
-def build_tls_context(server_cfg, base_dir):
-    """
-    TLS for every request. There is deliberately no plain-HTTP fallback: the
-    bearer tokens and the full weights would otherwise cross the network in the
-    clear.
-
-    tls-cert / tls-key are the server's certificate and private key. The cert's
-    subjectAltName must cover the address the clients dial (IP:140.226.4.75, and
-    IP:127.0.0.1 for the local UCD client), or their hostname check fails.
-
-    tls-client-ca is optional. When set, every client must also present a
-    certificate signed by that CA (mutual TLS), on top of its bearer token.
-    """
-    cert = server_cfg.get("tls-cert")
-    key = server_cfg.get("tls-key")
-    if not cert or not key:
-        raise SystemExit(
-            "[tool.fl.server] needs tls-cert and tls-key — see 'TLS certificates' "
-            "in README.md"
-        )
-    cert, key = _config_path(cert, base_dir), _config_path(key, base_dir)
-    for label, p in (("tls-cert", cert), ("tls-key", key)):
-        if not p.is_file():
-            raise SystemExit(f"{label} does not exist: {p}")
-
-    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-    ctx.minimum_version = ssl.TLSVersion.TLSv1_2
-    ctx.load_cert_chain(certfile=str(cert), keyfile=str(key))
-
-    client_ca = server_cfg.get("tls-client-ca")
-    if client_ca:
-        client_ca = _config_path(client_ca, base_dir)
-        if not client_ca.is_file():
-            raise SystemExit(f"tls-client-ca does not exist: {client_ca}")
-        ctx.verify_mode = ssl.CERT_REQUIRED
-        ctx.load_verify_locations(cafile=str(client_ca))
-    return ctx, cert, client_ca
-
-
-class TLSHTTPServer(ThreadingHTTPServer):
-    """
-    ThreadingHTTPServer with TLS on every accepted connection.
-
-    The handshake is deferred to the per-request thread rather than done in
-    accept(): accept() runs on the single serve_forever thread, so a slow or
-    stalled client there would block every other site's heartbeat.
-    """
-
-    def __init__(self, server_address, handler, ssl_context):
-        super().__init__(server_address, handler)
-        self.ssl_context = ssl_context
-
-    def get_request(self):
-        sock, addr = self.socket.accept()
-        return self.ssl_context.wrap_socket(
-            sock, server_side=True, do_handshake_on_connect=False
-        ), addr
-
-    def finish_request(self, request, client_address):
-        request.settimeout(TLS_HANDSHAKE_TIMEOUT_S)
-        try:
-            request.do_handshake()
-        except (ssl.SSLError, OSError) as exc:
-            # plain http://, a wrong CA at the client, a missing client cert
-            log(f"TLS handshake from {client_address[0]} failed: "
-                f"{type(exc).__name__}: {exc}")
-            return
-        request.settimeout(None)
-        super().finish_request(request, client_address)
+def pyproject_defaults():
+    """The [tool.flwr.app.config] defaults bundled with this app, used to tell
+    what the caller overrode on the command line."""
+    path = Path(__file__).resolve().parent / "pyproject.toml"
+    try:
+        with open(path, "rb") as f:
+            return tomllib.load(f)["tool"]["flwr"]["app"]["config"]
+    except Exception:
+        return {}
 
 
 # ---------------------------------------------------------------- aggregator
@@ -1028,124 +590,337 @@ class Aggregator:
             json.dump(payload, f, indent=2)
 
 
-# ---------------------------------------------------------------- orchestrator
+# ---------------------------------------------------------------- federation
 
-class Orchestrator:
-    def __init__(self, run, agg, registry, min_nodes, round_timeout):
-        self.run = run
+class Federation:
+    """
+    Talks to the sites through the Flower Grid: join, debug round, rounds,
+    finish. Every exchange is pushed to all participants at once and collected
+    with per-site timing, error replies, liveness tracking and a timeout.
+    """
+
+    def __init__(self, grid, agg, names, tokens, min_nodes, round_timeout,
+                 hb_timeout):
+        self.grid = grid
         self.agg = agg
-        self.registry = registry
+        self.names = names
+        self.token_to_site = {str(t): s for s, t in tokens.items()}
         self.min_nodes = int(min_nodes)
         self.round_timeout = float(round_timeout)
+        self.hb_timeout = float(hb_timeout)
 
-    def _drop_check(self, server_round, phase):
-        """Any participant that has gone silent aborts the run."""
-        dropped = self.registry.sweep()
-        relevant = [(s, r) for s, r in dropped if s in self.run.participants]
-        if relevant:
-            reasons = [
-                f"{self.registry.name(s)} dropped during round {server_round} {phase}: {r}"
-                for s, r in relevant
-            ]
-            self.run.abort(reasons)
-            self.agg.abort(server_round, phase, reasons)
+        self.node_of = {}          # site -> node_id
+        self.site_of = {}          # node_id -> site
+        self.participants = set()  # sites in the run
+        self.info = {}             # site -> join reply fields
+        self.site_counts = {}
+        self.site_val_counts = {}
+        self.offline_since = {}    # site -> time it was first seen offline
+        self.last_online = {}      # site -> last time it was seen online
 
-    def _client_reported_abort(self, server_round, phase):
-        with self.run.cv:
-            reasons = self.run.abort_reasons
-        if reasons:
-            self.agg.abort(server_round, phase, reasons)
+    def name(self, site):
+        return self.names.name(site)
 
-    def wait_for_participants(self):
+    # ---- liveness ----
+
+    def online_nodes(self):
+        return set(int(n) for n in self.grid.get_node_ids())
+
+    def check_liveness(self, rnd, phase, sites=None):
+        """Log every offline/online transition; abort when a site stays offline
+        past heartbeat-timeout-s."""
+        sites = self.participants if sites is None else sites
+        if not sites:
+            return
+        online = self.online_nodes()
+        now = time.time()
+        for site in sorted(sites):
+            node = self.node_of[site]
+            if node in online:
+                self.last_online[site] = now
+                if site in self.offline_since:
+                    gap = now - self.offline_since.pop(site)
+                    event(f"{self.name(site)} is back ONLINE at {now_hms()} after "
+                          f"~{gap:.0f}s offline (round {rnd} {phase})", GREEN)
+                continue
+            if site not in self.offline_since:
+                self.offline_since[site] = now
+                seen = self.last_online.get(site)
+                event(f"{self.name(site)} went OFFLINE at {now_hms()} during round "
+                      f"{rnd} {phase}: its SuperNode heartbeats stopped reaching "
+                      f"the SuperLink (last seen online "
+                      f"{datetime.fromtimestamp(seen):%H:%M:%S} — see that site's "
+                      f"logs/connection_{site}_*.txt for why). Waiting up to "
+                      f"{self.hb_timeout:.0f}s for it to come back.", RED)
+            elif now - self.offline_since[site] > self.hb_timeout:
+                gone = now - self.offline_since[site]
+                self.agg.abort(rnd, phase, [
+                    f"{self.name(site)} dropped during round {rnd} {phase}: offline "
+                    f"for {gone:.0f}s (timeout {self.hb_timeout:.0f}s), first seen "
+                    f"offline at {datetime.fromtimestamp(self.offline_since[site]):%H:%M:%S}. "
+                    f"The site's logs/connection_{site}_*.txt says why."
+                ])
+
+    # ---- message exchange ----
+
+    def exchange(self, rnd, phase, message_type, contents, timeout=None):
+        """
+        contents: {site: RecordDict}. Pushes one message per site and waits for
+        all replies. Returns ({site: reply}, {site: seconds from push to reply}).
+        """
+        timeout = self.round_timeout if timeout is None else float(timeout)
+        sites = sorted(contents)
+        msgs = [
+            Message(contents[s], dst_node_id=self.node_of[s],
+                    message_type=message_type, group_id=f"{phase} {rnd}", ttl=timeout)
+            for s in sites
+        ]
+        t0 = time.time()
+        ids = list(self.grid.push_messages(msgs))
+        site_of_msg = dict(zip(ids, sites))
+        t_pushed = time.time()
+        if t_pushed - t0 > 5:
+            log(f"round {rnd} {phase}: handing the messages to the SuperLink took "
+                f"{t_pushed - t0:.1f}s")
+
+        replies, took = {}, {}
+        deadline = t0 + timeout
+        last_note = t0
+        while len(replies) < len(ids):
+            pending = [i for i in ids if site_of_msg[i] not in replies]
+            for reply in self.grid.pull_messages(reply_to_message_ids=pending):
+                site = site_of_msg.get(reply.metadata.reply_to_message_id)
+                if site is None or site in replies:
+                    continue
+                took[site] = time.time() - t0
+                if reply.has_error():
+                    err = reply.error
+                    why = err.reason
+                    if int(err.code) == 5:  # NODE_UNAVAILABLE
+                        why = ("node unavailable — its SuperNode lost contact with "
+                               f"the SuperLink ({err.reason})")
+                    self.agg.abort(rnd, phase, [
+                        f"{self.name(site)} reported a failure in {phase} at round "
+                        f"{rnd}: [flower error {err.code}] {why}"
+                    ])
+                replies[site] = reply
+                log(f"round {rnd} {phase}: {self.name(site)} replied after "
+                    f"{took[site]:.1f}s")
+            if len(replies) == len(ids):
+                break
+
+            self.check_liveness(rnd, phase, sites=set(sites) - set(replies))
+            now = time.time()
+            if now > deadline:
+                missing = [s for s in sites if s not in replies]
+                self.agg.abort(rnd, phase, [
+                    f"round timeout of {timeout:.0f}s expired waiting for "
+                    f"{self.name(s)} in {phase}" for s in missing
+                ])
+            if now - last_note > WAITING_NOTE_EVERY_S:
+                last_note = now
+                waiting = ", ".join(self.name(s) for s in sites if s not in replies)
+                log(f"round {rnd} {phase}: still waiting for {waiting} "
+                    f"({(now - t0) / 60:.0f} min so far)")
+            time.sleep(POLL_S)
+        return replies, took
+
+    # ---- join ----
+
+    def wait_for_sites(self, spec_config):
+        """Send query.join to every SuperNode that shows up until min-nodes
+        sites have joined with a valid token."""
         log(f"waiting for {self.min_nodes} site(s) to connect...")
-        deadline = None
-        while True:
-            self.registry.sweep()
-            connected = self.registry.connected()
-            if len(connected) >= self.min_nodes:
-                self.run.participants = set(connected)
-                names = ", ".join(sorted(self.registry.name(s) for s in connected))
-                event(f"all {len(connected)} site(s) connected: {names} — starting run",
-                      CYAN)
+        asked = {}        # node_id -> message id
+        ignored = set()   # nodes refused (bad token, duplicate)
+        t_last_note = time.time()
+        while len(self.participants) < self.min_nodes:
+            online = self.online_nodes()
+            fresh = [n for n in online
+                     if n not in asked and n not in ignored and n not in self.site_of]
+            for node in fresh:
+                log(f"SuperNode {node} connected — sending join")
+                msg = Message(RecordDict({"config": ConfigRecord(spec_config)}),
+                              dst_node_id=node, message_type="query.join",
+                              group_id="join", ttl=self.round_timeout)
+                (mid,) = list(self.grid.push_messages([msg]))
+                asked[node] = mid
+
+            if asked:
+                by_mid = {m: n for n, m in asked.items()}
+                for reply in self.grid.pull_messages(reply_to_message_ids=list(by_mid)):
+                    node = by_mid.get(reply.metadata.reply_to_message_id)
+                    if node is None:
+                        continue
+                    del asked[node]
+                    self._handle_join(node, reply, ignored)
+
+            if time.time() - t_last_note > WAITING_NOTE_EVERY_S:
+                t_last_note = time.time()
+                have = ", ".join(self.name(s) for s in sorted(self.participants)) or "none"
+                log(f"still waiting for sites to join (joined: {have}; "
+                    f"SuperNodes online: {len(online)})")
+            time.sleep(POLL_S)
+
+        names = ", ".join(sorted(self.name(s) for s in self.participants))
+        event(f"all {len(self.participants)} site(s) connected: {names} — "
+              f"starting run", CYAN)
+
+    def _handle_join(self, node, reply, ignored):
+        if reply.has_error():
+            err = reply.error
+            # a client that cannot build a matching model is fatal, as before
+            self.agg.abort(0, "join", [
+                f"SuperNode {node} failed to join: [flower error {err.code}] "
+                f"{err.reason}"
+            ])
+        c = reply.content["config"]
+        site = self.token_to_site.get(str(c.get("token", "")))
+        claimed = str(c.get("site", "?"))
+        if site is None:
+            log(f"SuperNode {node} (claims site '{claimed}', host {c.get('host')}) "
+                f"presented an unknown token — ignored")
+            ignored.add(node)
+            return
+        if site != claimed:
+            log(f"SuperNode {node} has {site}'s token but says it is '{claimed}' "
+                f"— ignored")
+            ignored.add(node)
+            return
+        old = self.node_of.get(site)
+        if old is not None and old != node:
+            if old in self.online_nodes():
+                log(f"{self.name(site)} joined twice (SuperNodes {old} and {node}) "
+                    f"— keeping {old}, ignoring {node}")
+                ignored.add(node)
                 return
-            self._client_reported_abort(0, "join")
-            time.sleep(1.0)
+            log(f"{self.name(site)} re-joined as SuperNode {node} "
+                f"(previous SuperNode {old} is offline)")
+            self.site_of.pop(old, None)
 
-    def collect(self, server_round, phase, store_getter):
-        deadline = time.time() + self.round_timeout
-        while True:
-            with self.run.cv:
-                have = set(store_getter().keys())
-                if self.run.participants.issubset(have):
-                    return dict(store_getter())
-                self.run.cv.wait(1.0)
+        self.node_of[site] = node
+        self.site_of[node] = site
+        self.participants.add(site)
+        self.last_online[site] = time.time()
+        self.info[site] = {k: c.get(k) for k in
+                           ("host", "python", "torch", "timm", "numpy", "flwr", "device")}
+        counts = {int(k): int(v) for k, v in json.loads(c["train_class_counts"]).items()}
+        val_counts = {int(k): int(v) for k, v in json.loads(c["val_class_counts"]).items()}
+        self.site_counts[site] = counts
+        self.site_val_counts[site] = val_counts
+        event(f"{self.name(site)} is connected as of {now_hms()} "
+              f"(SuperNode {node}, host {c.get('host')}, {c.get('device')})", GREEN)
+        log(f"{self.name(site)} reports train class counts {counts}")
+        log(f"{self.name(site)} reports val class counts {val_counts}")
+        log(f"{self.name(site)} versions: python {c.get('python')} torch "
+            f"{c.get('torch')} timm {c.get('timm')} numpy {c.get('numpy')} "
+            f"flwr {c.get('flwr')}")
+        ours = {"torch": torch.__version__, "numpy": np.__version__}
+        try:
+            import timm
+            import flwr
+            ours.update(timm=timm.__version__, flwr=flwr.__version__)
+        except Exception:
+            pass
+        for k, v in ours.items():
+            if c.get(k) and str(c.get(k)) != str(v):
+                event(f"WARNING: {self.name(site)} runs {k} {c.get(k)}, the server "
+                      f"runs {v} — run `uv sync --frozen` at that site", YELLOW)
 
-            self._client_reported_abort(server_round, phase)
-            self._drop_check(server_round, phase)
+    # ---- debug round ----
 
-            if time.time() > deadline:
-                with self.run.cv:
-                    missing = self.run.participants - set(store_getter().keys())
-                reasons = [
-                    f"round timeout of {self.round_timeout:.0f}s expired waiting for "
-                    f"{self.registry.name(s)} in {phase}" for s in sorted(missing)
-                ]
-                self.run.abort(reasons)
-                self.agg.abort(server_round, phase, reasons)
+    def debug_round(self, reference, manifest, trips):
+        """The global weights make `trips` full round trips to every site.
 
-    def run_rounds(self, fit_config_fn, eval_config_fn):
-        for rnd in range(1, self.run.num_rounds + 1):
-            self.agg.start_round(rnd)
-            self.run.begin_phase("fit", rnd, fit_config_fn(rnd))
-            raw = self.collect(rnd, "fit", lambda: self.run.fit_results)
+        Each direction is XOR-masked with its own byte so Flower's
+        content-addressed object store can never answer from a cache — every
+        trip really moves the full payload down and back up. Both ends check the
+        SHA-256 of the unmasked weights.
+        """
+        if trips <= 0:
+            log("debug round disabled (debug-round-trips = 0)")
+            return
+        want = digest(reference)
+        mb = nbytes(reference) / 1024**2
+        event(f"DEBUG ROUND: sending the global weights ({mb:.0f} MB, sha256 "
+              f"{want[:16]}…) to every site and back, {trips} times", CYAN)
+        per_site = {s: [] for s in self.participants}
+        for trip in range(1, trips + 1):
+            k_down, k_up = (2 * trip + 1) % 256, (2 * trip + 2) % 256
+            record = to_record(xor_params(reference, k_down))
+            cfg = ConfigRecord({"trip": trip, "trips": trips, "sha256": want,
+                                "key-down": k_down, "key-up": k_up,
+                                "server_round": 0})
+            t_sent = time.time()
+            replies, took = self.exchange(
+                0, f"debug trip {trip}/{trips}", "query.echo",
+                {s: RecordDict({"arrays": record, "config": cfg})
+                 for s in self.participants})
+            del record
+            for site in sorted(replies):
+                rep = replies[site]
+                c = rep.content["config"]
+                try:
+                    back = xor_params(from_record(rep.content["arrays"],
+                                                  expect=manifest), k_up)
+                    up_ok = digest(back) == want
+                    del back
+                except ValueError as e:
+                    up_ok, c_err = False, str(e)
+                down_ok = bool(c.get("match", False))
+                rtt = took[site]
+                handler = float(c.get("handler-s", float("nan")))
+                down_s = float(c.get("received-at", float("nan"))) - t_sent
+                per_site[site].append(rtt)
+                log(f"debug trip {trip}/{trips} {self.name(site)}: {mb:.0f} MB down + "
+                    f"{mb:.0f} MB up in {rtt:.1f}s ({2 * mb / rtt:.1f} MB/s overall); "
+                    f"site got it after ~{down_s:.1f}s (needs synced clocks), "
+                    f"site-side handling {handler:.1f}s; sha256 down "
+                    f"{'OK' if down_ok else 'MISMATCH'}, up {'OK' if up_ok else 'MISMATCH'}")
+                if not (down_ok and up_ok):
+                    self.agg.abort(0, "debug", [
+                        f"debug trip {trip}/{trips} to {self.name(site)}: weights "
+                        f"corrupted in transit (sha256 down "
+                        f"{'OK' if down_ok else 'MISMATCH'}, up "
+                        f"{'OK' if up_ok else 'MISMATCH'})"
+                    ])
+            del replies
+        for site, rtts in sorted(per_site.items()):
+            log(f"debug round {self.name(site)}: {len(rtts)} round trips, "
+                f"min {min(rtts):.1f}s / median {sorted(rtts)[len(rtts) // 2]:.1f}s / "
+                f"max {max(rtts):.1f}s per {2 * mb:.0f} MB")
+        event(f"DEBUG ROUND PASSED: {trips} verified round trips to every site — "
+              f"starting training", GREEN)
 
-            results = [(s, n, p, m) for s, (n, p, m) in raw.items()]
-            if len(results) < self.min_nodes:
-                self.agg.abort(rnd, "fit", [
-                    f"only {len(results)} of {self.min_nodes} expected client(s) "
-                    f"returned a result for round {rnd} fit"
-                ])
-            new_params = self.agg.aggregate_fit(rnd, results, self.run.reference)
+    # ---- finish ----
 
-            # Drop the per-site weight copies before evaluate starts. They are
-            # ~1.2 GB each for the ViT and were otherwise pinned for the whole
-            # evaluate phase.
-            del results, raw
-            with self.run.cv:
-                self.run.fit_results = {}
-
-            self.run.set_params(new_params)
-
-            self.agg.start_evaluate(rnd)
-            self.run.begin_phase("evaluate", rnd, eval_config_fn(rnd))
-            raw = self.collect(rnd, "evaluate", lambda: self.run.eval_results)
-
-            ev = [(s, loss, n, m) for s, (loss, n, m) in raw.items()]
-            if len(ev) < self.min_nodes:
-                self.agg.abort(rnd, "evaluate", [
-                    f"only {len(ev)} of {self.min_nodes} expected client(s) "
-                    f"returned a result for round {rnd} evaluate"
-                ])
-            self.agg.aggregate_evaluate(rnd, ev)
-
-        self.run.finish("done")
-        self.agg.write_outputs(self.run.num_rounds, status="finished")
+    def finish(self, status, reason=""):
+        """Tell every reachable site the run is over so its SuperNode exits."""
+        sites = [s for s in self.participants if self.node_of.get(s) in self.online_nodes()]
+        if not sites:
+            return
+        cfg = ConfigRecord({"status": status, "reason": reason[:2000]})
+        msgs = [Message(RecordDict({"config": cfg}), dst_node_id=self.node_of[s],
+                        message_type="query.finish", group_id="finish",
+                        ttl=FINISH_WAIT_S) for s in sites]
+        try:
+            ids = list(self.grid.push_messages(msgs))
+            deadline = time.time() + FINISH_WAIT_S
+            got = 0
+            while got < len(ids) and time.time() < deadline:
+                got += len(list(self.grid.pull_messages(reply_to_message_ids=ids)))
+                time.sleep(POLL_S)
+            log(f"told {got}/{len(ids)} site(s) the run is {status}")
+        except Exception as e:
+            log(f"could not notify sites that the run is {status}: {e}")
 
 
 # ---------------------------------------------------------------- main
 
-def main():
-    ap = argparse.ArgumentParser(description="Federated server for the MS classifier")
-    ap.add_argument("--pyproject", default="pyproject.toml")
-    ap.add_argument("--run-config", default="",
-                    help="overrides, e.g. \"lr=0.001 batch-size=8 trial-tag='x'\"")
-    ap.add_argument("--host", default=None)
-    ap.add_argument("--port", type=int, default=None)
-    args = ap.parse_args()
-
-    rc, server_cfg, sites_cfg = load_config(args.pyproject, args.run_config)
-    # what the caller typed, as opposed to what pyproject.toml defaults to
-    explicit = set(parse_run_overrides(args.run_config))
+@app.main()
+def main(grid: Grid, context: Context) -> None:
+    rc, sites_cfg = split_run_config(context.run_config)
+    defaults = pyproject_defaults()
 
     num_rounds   = int(rc["num-server-rounds"])
     min_nodes    = int(rc["min-nodes"])
@@ -1174,11 +949,14 @@ def main():
     retfound_lr = float(rc.get("retfound-lr", 1e-3))
     retfound_wd = float(rc.get("retfound-weight-decay", 0.05))
 
+    round_timeout = float(rc.get("round-timeout-s", DEFAULT_ROUND_TIMEOUT_S))
+    hb_timeout = float(rc.get("heartbeat-timeout-s", DEFAULT_HEARTBEAT_TIMEOUT_S))
+    debug_trips = int(rc.get("debug-round-trips", 5))
+
     if backbone == "retfound":
         # Clients are overwritten with the server's global weights before their
         # first gradient step, so the server's copy is the only one that seeds
-        # the federation. Without it every site would train a random-init ViT-L
-        # and nothing would say so.
+        # the federation.
         if not retfound_weights:
             raise SystemExit(
                 "backbone=retfound requires 'retfound-weights' in the run-config "
@@ -1190,24 +968,15 @@ def main():
             )
         # lr/weight-decay are the SGD numbers for the resnet. Refuse rather than
         # silently ignore them, so nobody sets lr= and wonders why it did nothing.
-        ignored = sorted({"lr", "weight-decay"} & explicit)
+        ignored = sorted(k for k in ("lr", "weight-decay")
+                         if k in defaults and rc.get(k) != defaults[k])
         if ignored:
             raise SystemExit(
                 f"backbone=retfound ignores {ignored} — those are the resnet's SGD "
                 f"settings. Use retfound-lr / retfound-weight-decay instead."
             )
-        # the client-side optimizer settings travel in fit_config
+        # the client-side optimizer settings travel in the train config
         lr, weight_decay = retfound_lr, retfound_wd
-
-    host = args.host or server_cfg.get("host", DEFAULT_HOST)
-    port = int(args.port or server_cfg.get("port", DEFAULT_PORT))
-    round_timeout = float(server_cfg.get("round-timeout-s", DEFAULT_ROUND_TIMEOUT_S))
-    hb_timeout = float(server_cfg.get("heartbeat-timeout-s", DEFAULT_HEARTBEAT_TIMEOUT_S))
-    # before the model build, so a missing cert fails in seconds rather than
-    # after a 1.2 GB RETFound load
-    ssl_context, tls_cert, tls_client_ca = build_tls_context(
-        server_cfg, Path(args.pyproject).resolve().parent
-    )
 
     output_dir = RESULTS_ROOT / trial_tag
     tb_dir = TB_ROOT / trial_tag
@@ -1216,11 +985,16 @@ def main():
 
     setup_logging(output_dir)
 
+    import flwr
     log("=" * 60)
     log(f"torch  {torch.__version__}")
     log(f"numpy  {np.__version__}")
+    log(f"flwr   {flwr.__version__}")
     log(f"python {platform.python_version()}")
     log(f"host   {platform.node()}")
+    log(f"run id {context.run_id}")
+    if os.environ.get("FL_DEBUG_LOG"):
+        log(f"connection log {os.environ['FL_DEBUG_LOG']}")
     log("=" * 60)
     log(f"trial={trial_tag} backbone={backbone} lr={lr} wd={weight_decay} "
         f"epochs={local_epochs} bs={batch_size} rounds={num_rounds} "
@@ -1232,13 +1006,11 @@ def main():
     log(f"results  -> {output_dir}")
     log(f"tensorboard -> {tb_dir}")
     log(f"round_timeout={round_timeout}s heartbeat_timeout={hb_timeout}s, "
-        f"abort-on-first-failure enabled")
-    log(f"tls cert={tls_cert} mutual-tls="
-        f"{'on (client CA ' + str(tls_client_ca) + ')' if tls_client_ca else 'off'}")
+        f"abort-on-first-failure enabled, debug round {debug_trips} trip(s)")
 
-    registry = SiteRegistry(sites_cfg, hb_timeout)
-    for sid in registry.site_ids():
-        log(f"configured site '{sid}' -> {registry.name(sid)}")
+    names = SiteNames(sites_cfg)
+    for sid in sites_cfg:
+        log(f"configured site '{sid}' -> {names.name(sid)}")
 
     ref_model, model_spec = build_model(
         backbone,
@@ -1250,6 +1022,7 @@ def main():
         (k, v.detach().cpu().numpy().copy())
         for k, v in ref_model.state_dict().items()
     )
+    manifest = manifest_of(reference)
     n_bytes = sum(v.nbytes for v in reference.values())
     source = "ImageNet weights" if backbone == "resnet" else Path(retfound_weights).name
     log(f"global model initialised from {source} "
@@ -1261,13 +1034,25 @@ def main():
         model_spec["encoder_fingerprint"] = fp
     del ref_model
 
+    # the model description every message carries, so each ClientApp process
+    # builds exactly this layout
+    spec_config = {
+        "backbone": model_spec["backbone"],
+        "finetune": bool(model_spec.get("finetune", True)),
+        "manifest": json.dumps(manifest),
+        "num_rounds": num_rounds,
+        "trial_tag": trial_tag,
+    }
+    if model_spec.get("input_hw"):
+        spec_config["input_hw"] = [int(x) for x in model_spec["input_hw"]]
+    if model_spec.get("encoder_fingerprint") is not None:
+        spec_config["encoder_fingerprint"] = float(model_spec["encoder_fingerprint"])
+
     if save_round_weights:
-        # per saved round: every site + the server, plus the previous round's
-        # server when it was not itself saved; plus the round 0 initial model
         saved = [r for r in range(1, num_rounds + 1)
                  if r % save_every == 0 or r == num_rounds]
         n_files = 1 + sum(
-            len(registry.site_ids()) + 1
+            len(sites_cfg) + 1
             + (1 if r > 1 and not ((r - 1) % save_every == 0) else 0)
             for r in saved
         )
@@ -1275,110 +1060,165 @@ def main():
             f"({len(saved)} rounds): {n_files} files, "
             f"~{n_files * n_bytes / 1024**3:.1f} GB -> {output_dir / 'round_weights'}")
 
-    run = Run(registry, reference, num_rounds, model_spec=model_spec)
-    agg = Aggregator(output_dir, tb_dir, dict(rc), min_nodes, registry,
+    agg = Aggregator(output_dir, tb_dir, dict(rc), min_nodes, names,
                      save_round_weights=save_round_weights,
                      save_every=save_every, num_rounds=num_rounds)
     agg.save_initial_weights(reference)
 
-    Handler.RUN = run
-    httpd = TLSHTTPServer((host, port), Handler, ssl_context)
-    httpd.daemon_threads = True
-    threading.Thread(target=httpd.serve_forever, daemon=True).start()
-    event(f"federated server listening on https://{host}:{port}", CYAN)
+    tokens = {sid: e["token"] for sid, e in sites_cfg.items()}
+    fed = Federation(grid, agg, names, tokens, min_nodes, round_timeout, hb_timeout)
 
-    orch = Orchestrator(run, agg, registry, min_nodes, round_timeout)
-
-    # filled in once every participant has joined and reported its class counts;
-    # eval reads it too so the client builds a single set of loaders
+    # filled in once every participant has joined and reported its class counts
     caps = {"train_per_class": None, "val_total": None}
 
+    def with_caps(d):
+        if caps["train_per_class"] is not None:
+            d["max_per_class_train"] = int(caps["train_per_class"])
+        if caps["val_total"] is not None:
+            d["max_val_total"] = int(caps["val_total"])
+        return d
+
     def fit_config(server_round: int):
-        return {
+        return with_caps({
+            **spec_config,
             "server_round": server_round,
             "lr": lr,
             "weight_decay": weight_decay,
             "epochs": local_epochs,
             "batch_size": batch_size,
-            "max_per_class_train": caps["train_per_class"],
-            "max_val_total": caps["val_total"],
             "layer_decay": retfound_layer_decay,
-        }
+        })
 
     def eval_config(server_round: int):
-        return {
+        return with_caps({
+            **spec_config,
             "server_round": server_round,
             "batch_size": batch_size,
-            "max_per_class_train": caps["train_per_class"],
-            "max_val_total": caps["val_total"],
-        }
+            "last_round": server_round == num_rounds,
+        })
 
     def resolve_train_cap():
-        with run.cv:
-            counts = dict(run.site_counts)
-            participants = set(run.participants)
-        cap, detail = train_cap_from_counts(counts, participants, registry)
+        cap, detail = train_cap_from_counts(fed.site_counts, fed.participants, names)
         if cap is None:
             event(f"no common train cap: {detail} — each site will fall back to "
                   f"balancing against its own minority class", RED)
             return
         caps["train_per_class"] = cap
         for sid, own in sorted(detail.items()):
-            log(f"  {registry.name(sid)}: minority class has {own} images")
+            log(f"  {names.name(sid)}: minority class has {own} images")
         event(f"train cap set to {cap} images per class "
               f"({2 * cap} per epoch at every site)", CYAN)
 
     def resolve_val_cap():
-        with run.cv:
-            counts = dict(run.site_val_counts)
-            participants = set(run.participants)
-        cap, detail = val_cap_from_counts(counts, participants, registry)
+        cap, detail = val_cap_from_counts(fed.site_val_counts, fed.participants, names)
         if cap is None:
             event(f"no common val size: {detail} — each site will validate on "
                   f"its whole val split", RED)
             return
         caps["val_total"] = cap
         for sid, own in sorted(detail.items()):
-            log(f"  {registry.name(sid)}: val split has {own} images")
+            log(f"  {names.name(sid)}: val split has {own} images")
         event(f"val size set to {cap} images at every site (fixed subset, "
               f"same images every round)", CYAN)
 
+    def run_rounds():
+        global_params = reference
+        for rnd in range(1, num_rounds + 1):
+            agg.start_round(rnd)
+            record = to_record(global_params)
+            cfg = ConfigRecord(fit_config(rnd))
+            replies, _ = fed.exchange(
+                rnd, "fit", "train",
+                {s: RecordDict({"arrays": record, "config": cfg})
+                 for s in fed.participants})
+            del record
+
+            results = []
+            for site, rep in sorted(replies.items()):
+                try:
+                    params = from_record(rep.content["arrays"], expect=manifest)
+                    m = rep.content["metrics"]
+                    n = int(m["num-examples"])
+                except Exception as exc:
+                    agg.abort(rnd, "fit", [
+                        f"{names.name(site)} sent a malformed fit reply: "
+                        f"{type(exc).__name__}: {exc}"
+                    ])
+                metrics = {"site": site, "loss": float(m["loss"]),
+                           "accuracy": float(m["accuracy"]), "auc": float(m["auc"])}
+                results.append((site, n, params, metrics))
+            del replies
+            if len(results) < min_nodes:
+                agg.abort(rnd, "fit", [
+                    f"only {len(results)} of {min_nodes} expected client(s) "
+                    f"returned a result for round {rnd} fit"
+                ])
+            new_params = agg.aggregate_fit(rnd, results, reference)
+            # drop the per-site weight copies (~1.2 GB each for the ViT) before
+            # evaluate starts
+            del results
+            global_params = new_params
+
+            agg.start_evaluate(rnd)
+            record = to_record(global_params)
+            cfg = ConfigRecord(eval_config(rnd))
+            replies, _ = fed.exchange(
+                rnd, "evaluate", "evaluate",
+                {s: RecordDict({"arrays": record, "config": cfg})
+                 for s in fed.participants})
+            del record
+
+            ev = []
+            for site, rep in sorted(replies.items()):
+                m = rep.content["metrics"]
+                ev.append((site, float(m["loss"]), int(m["num-examples"]),
+                           {"site": site, "loss": float(m["loss"]),
+                            "accuracy": float(m["accuracy"]),
+                            "auc": float(m["auc"])}))
+            if len(ev) < min_nodes:
+                agg.abort(rnd, "evaluate", [
+                    f"only {len(ev)} of {min_nodes} expected client(s) "
+                    f"returned a result for round {rnd} evaluate"
+                ])
+            agg.aggregate_evaluate(rnd, ev)
+
+        agg.write_outputs(num_rounds, status="finished")
+
+    phase = {"round": 0, "name": "join"}
     try:
-        orch.wait_for_participants()
+        fed.wait_for_sites(spec_config)
         resolve_train_cap()
         resolve_val_cap()
-        orch.run_rounds(fit_config, eval_config)
+        phase["name"] = "debug"
+        fed.debug_round(reference, manifest, debug_trips)
+        phase["name"] = "rounds"
+        run_rounds()
     except RunAborted as exc:
-        run.finish("aborted")
-        time.sleep(2.0)  # let clients observe the aborted phase and exit cleanly
+        fed.finish("aborted", str(exc))
         print(paint(str(exc), RED), file=sys.stderr, flush=True)
-        httpd.shutdown()
-        sys.exit(1)
+        raise SystemExit(1)
     except KeyboardInterrupt:
-        reasons = ["interrupted from the terminal (SIGINT)"]
-        run.abort(reasons)
+        reasons = ["interrupted (SIGINT) — `flwr stop`, Ctrl-C, or the SuperLink "
+                   "shutting down"]
         try:
-            agg.abort(run.round, run.phase, reasons)
+            agg.abort(len(agg.history["round"]), phase["name"], reasons)
         except RunAborted:
             pass
-        httpd.shutdown()
-        sys.exit(130)
+        fed.finish("aborted", reasons[0])
+        raise SystemExit(130)
+    except SystemExit:
+        raise
     except BaseException as exc:
         tb = "".join(traceback.format_exception(type(exc), exc, exc.__traceback__))
         reasons = [f"server-side {type(exc).__name__}: {exc}\n{tb}"]
-        run.abort(reasons)
         try:
-            agg.abort(run.round, run.phase, reasons)
+            agg.abort(len(agg.history["round"]), phase["name"], reasons)
         except RunAborted:
             pass
-        httpd.shutdown()
-        sys.exit(1)
+        fed.finish("aborted", f"server-side {type(exc).__name__}: {exc}")
+        raise SystemExit(1)
 
     event(f"run {trial_tag} finished — best val AUC {fmt(agg.best_val_auc)} "
           f"at round {agg.best_round}", GREEN)
+    fed.finish("done")
     agg.writer.close()
-    httpd.shutdown()
-
-
-if __name__ == "__main__":
-    main()

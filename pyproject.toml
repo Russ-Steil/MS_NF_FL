@@ -6,7 +6,12 @@ build-backend="hatchling.build"
 name="hereditary-ms"
 version="0.1.0"
 description="Federated OCT MS diagnosis"
+license="Apache-2.0"
+# flwr 1.45 needs >= 3.11. Both sites get the exact versions in uv.lock
+# (`uv sync --frozen`), so timm cannot drift between them.
+requires-python=">=3.11,<3.13"
 dependencies=[
+    "flwr==1.45.0",
     "numpy==2.4.6",
     "torch==2.14.0",
     "torchvision==0.29.0",
@@ -22,58 +27,51 @@ dependencies=[
     # keys across releases, and FedAvg matches tensors positionally by name —
     # a version skew between the two sites breaks the run at join.
     "timm==1.0.27",
-    "safetensors==0.6.2"
+    "safetensors==0.6.2",
+    # connection log: process / host memory at every probe
+    "psutil",
 ]
 
-[tool.hatch.build.targets.wheel]
-packages=["."]
+[project.optional-dependencies]
+# visualization/visualize_trajectory.py inlines plotly.js into the report when
+# installed (otherwise the page loads it from the CDN)
+viz=["plotly"]
 
-[tool.hatch.build]
-include=[
-    "*.py",
-    "pyproject.toml",
+[tool.uv]
+# the repo is a flat set of modules run in place, not an installable package
+package=false
+
+# ---------------------------------------------------------------- flower app
+#
+# The Flower App Bundle (FAB) that `flwr run` ships to the SuperLink and on to
+# every SuperNode holds only the *.py files below plus this file, so both sites
+# always execute the server's copy of the code. Data, caches, results, certs and
+# keys never leave this machine.
+
+[tool.flwr.app]
+publisher="ucd-ophthalmology"
+fab-include=["*.py"]
+fab-exclude=[
+    "run_server.py",
+    "run_supernode.py",
+    "cache_images.py",
+    "inference.py",
+    "entropy_uq.py",
+    "douwe_graph.py",
 ]
-exclude=[
-    "debug_logs/**",
-    "results/**",
-    "runs/**",
-    "data/**",
-    "*.pth",
-    "*.png",
-]
 
-[tool.fl.server]
-host = "0.0.0.0"
-port = 9092
-round-timeout-s = 7200
-# Generous on purpose: a client is silent while it builds its model, and a cold
-# 1.2 GB RETFound read off network storage can take minutes. Dropping a site
-# here aborts the entire run.
-heartbeat-timeout-s = 300
-# TLS is mandatory. Paths are relative to this file. The cert's subjectAltName
-# must include IP:140.226.4.75 and IP:127.0.0.1 — see README.md. Same certs
-# as MS_FL_DEBUG, so Padova uses one ca.crt for both.
-tls-cert = "certs/server.crt"
-tls-key = "certs/server.key"
-# Uncomment to require a client certificate from every site (mutual TLS)
-# tls-client-ca = "certs/ca.crt"
+[tool.flwr.app.components]
+serverapp="fl_server:app"
+clientapp="fl_client:app"
 
-[tool.fl.sites.ucd]
-display-name = "University of Denver"
-token = "158a6bef3ec90e23620d9d5bb3fd0a3f"
-
-[tool.fl.sites.unipd]
-display-name = "University of Padova"
-token = "b07ccfadd516825c604811dc161d4b73"
-
-[tool.fl.config]
+[tool.flwr.app.config]
 num-server-rounds = 300
 min-nodes = 2
 # lr / weight-decay apply to the resnet backbone (SGD + momentum)
 lr = 0.0005
 weight-decay = 0.0001
 local-epochs = 10
-batch-size = 16
+batch-size = 4
 trial-tag = "nonretina_matched_10122026"
 # true saves every client's upload and the aggregated server weights each round
 # to results/<trial-tag>/round_weights/ — (sites + 1) x rounds files, plus the
@@ -86,7 +84,7 @@ save-round-weights = false
 save-round-weights-every = 1
 
 # "resnet" or "retfound". Set it in run_trial.sh; the server hands it to every
-# client at /join so all three build the same architecture.
+# client at join so all three build the same architecture.
 backbone = "retfound"
 # The server's checkpoint seeds the whole federation, so this is required when
 # backbone = "retfound". Clients may pass their own copy via --weights-path,
@@ -100,3 +98,22 @@ retfound-finetune = true
 retfound-lr = 0.001
 retfound-weight-decay = 0.05
 retfound-layer-decay = 0.75
+
+# ---- connection / failure policy (was [tool.fl.server]) ----
+round-timeout-s = 7200
+# How long a site may stay offline (no SuperNode heartbeat reaching the
+# SuperLink) before the run is aborted. Flower itself flags a node offline after
+# ~60 s of missed heartbeats; that moment is logged at once, and the run only
+# aborts if the site has not come back within this window.
+heartbeat-timeout-s = 300
+# Before round 1, the global (RETFound) weights make this many full round trips
+# server -> site -> server, SHA-256 checked both ways and timed. A broken link
+# fails here, with a named reason, instead of halfway through training.
+debug-round-trips = 5
+
+# ---- sites ----
+# The token is passed by each site's launcher (FL_TOKEN) and checked at join.
+sites.ucd.display-name = "University of Denver"
+sites.ucd.token = "158a6bef3ec90e23620d9d5bb3fd0a3f"
+sites.unipd.display-name = "University of Padova"
+sites.unipd.token = "b07ccfadd516825c604811dc161d4b73"
