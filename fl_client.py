@@ -643,6 +643,13 @@ def join(msg: Message, context: Context, node) -> Message:
         "flwr": flwr.__version__,
         "device": gpu,
     })
+    hint = os.environ.get("FL_TRANSFER_HINT")
+    if hint:  # model size, so the SuperNode can show % for the first download
+        try:
+            Path(hint).write_text(str(sum(
+                v.numel() * v.element_size() for v in client.model.state_dict().values())))
+        except OSError:
+            pass
     client.close()
     return Message(RecordDict({"config": reply}), reply_to=msg)
 

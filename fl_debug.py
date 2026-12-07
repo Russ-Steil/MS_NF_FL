@@ -41,6 +41,7 @@ import errno
 import faulthandler
 import io
 import logging
+import json
 import os
 import platform
 import re
@@ -798,9 +799,10 @@ class FleetGuardMiddleware:
     PeerWatch.
     """
 
-    def __init__(self, app, watch: PeerWatch):
+    def __init__(self, app, watch: PeerWatch, counter: "TransferCounter" = None):
         self.app = app
         self.watch = watch
+        self.counter = counter
 
     async def __call__(self, scope, receive, send):
         if scope.get("type") != "http":
@@ -823,11 +825,27 @@ class FleetGuardMiddleware:
 
         t0 = time.monotonic()
         st = {"in": 0, "out": 0, "status": None, "done": False, "gone": False}
+        # chunk bytes per SuperNode for the ServerApp's progress lines
+        obj_dir = _OBJECT_PATHS.get(path) if self.counter is not None else None
+        ob = {"head": b"", "node": None, "pending": 0}
+
+        def count_in(body):
+            if ob["node"] is None and len(ob["head"]) < 64:
+                ob["head"] += body[:64]
+                ob["node"] = node_id_from_request_head(ob["head"])
+            if obj_dir == "up":
+                if ob["node"] is None:
+                    ob["pending"] += len(body)
+                else:
+                    self.counter.add(ob["node"], "up", ob["pending"] + len(body))
+                    ob["pending"] = 0
 
         async def rx():
             msg = await receive()
             if msg.get("type") == "http.request":
                 st["in"] += len(msg.get("body", b""))
+                if obj_dir:
+                    count_in(msg.get("body", b""))
             elif msg.get("type") == "http.disconnect" and not st["done"]:
                 st["gone"] = True
             return msg
@@ -837,6 +855,8 @@ class FleetGuardMiddleware:
                 st["status"] = msg.get("status")
             elif msg.get("type") == "http.response.body":
                 st["out"] += len(msg.get("body", b""))
+                if obj_dir == "down" and ob["node"] is not None:
+                    self.counter.add(ob["node"], "down", len(msg.get("body", b"")))
                 if not msg.get("more_body"):
                     st["done"] = True
             await send(msg)
@@ -850,6 +870,234 @@ class FleetGuardMiddleware:
         finally:
             self.watch.record(ip, path, st["status"], time.monotonic() - t0,
                               st["in"], st["out"], st["gone"], error)
+
+
+# ---------------------------------------------------------------- transfer progress
+
+TRANSFER_MIN_BYTES = 20 * 1024**2   # smaller messages (join, finish) print nothing
+TRANSFER_STEP_PCT = 10
+TRANSFER_STALL_S = 60.0
+_OBJECT_PATHS = {"/v1/fleet/pull-object": "down", "/v1/fleet/push-object": "up"}
+
+
+def progress_bar(pct: float, width: int = 20) -> str:
+    n = max(0, min(width, int(round(pct / 100 * width))))
+    return "[" + "#" * n + "." * (width - n) + "]"
+
+
+def fmt_duration(s: float) -> str:
+    s = int(max(0, s))
+    return f"{s // 60}m{s % 60:02d}s" if s >= 60 else f"{s}s"
+
+
+class TransferProgress:
+    """
+    Progress of one message's chunks between this SuperNode and the SuperLink.
+    Prints a line at every 10 % (to the console, hence the SLURM .out and the
+    connection log), a line if no chunk arrives for 60 s, and a final line.
+    `exact` = the total is known (uploads); downloads use the size of the
+    weights this site last saw, so they are shown as approximate and held at
+    99 % until the last chunk is in.
+    """
+
+    def __init__(self, label: str, total: int, exact: bool):
+        self.label, self.total, self.exact = label, int(total or 0), exact
+        self.done_bytes = 0
+        self.t0 = time.monotonic()
+        self.t_last = self.t0
+        self.next_pct = TRANSFER_STEP_PCT
+        self.next_mb = 100
+        self.finished = False
+        self.lock = threading.Lock()
+        threading.Thread(target=self._watch_stall, name="fl-transfer-stall",
+                         daemon=True).start()
+
+    def _say(self, text: str) -> None:
+        print(f"[transfer] {self.label:<22} {text}", flush=True)
+
+    def _rate(self) -> float:
+        return self.done_bytes / max(time.monotonic() - self.t0, 1e-6)
+
+    def add(self, n: int) -> None:
+        with self.lock:
+            self.done_bytes += n
+            self.t_last = time.monotonic()
+            mb, rate = self.done_bytes / 1024**2, self._rate()
+            if self.total >= TRANSFER_MIN_BYTES:
+                pct = min(100.0 * self.done_bytes / self.total, 99.0)
+                if pct >= self.next_pct:
+                    while self.next_pct <= pct:
+                        self.next_pct += TRANSFER_STEP_PCT
+                    eta = (self.total - self.done_bytes) / max(rate, 1)
+                    self._say(f"{progress_bar(pct)} {pct:3.0f}%  "
+                              f"{'' if self.exact else '~'}{mb:.0f}/"
+                              f"{self.total / 1024**2:.0f} MB  "
+                              f"{rate / 1024**2:.1f} MB/s  ETA {fmt_duration(eta)}")
+            elif mb >= self.next_mb:   # size unknown: report every 100 MB
+                self.next_mb += 100
+                self._say(f"{mb:.0f} MB so far  {rate / 1024**2:.1f} MB/s")
+
+    def done(self) -> None:
+        with self.lock:
+            self.finished = True
+            if self.done_bytes >= TRANSFER_MIN_BYTES:
+                took = time.monotonic() - self.t0
+                self._say(f"{progress_bar(100)} 100%  {self.done_bytes / 1024**2:.0f} MB "
+                          f"in {fmt_duration(took)} "
+                          f"({self._rate() / 1024**2:.1f} MB/s)")
+
+    def fail(self, exc: BaseException) -> None:
+        with self.lock:
+            self.finished = True
+            if self.done_bytes:
+                self._say(f"FAILED after {self.done_bytes / 1024**2:.0f} MB "
+                          f"({fmt_duration(time.monotonic() - self.t0)}): "
+                          f"{type(exc).__name__}: {exc}")
+
+    def _watch_stall(self) -> None:
+        warned_at = 0.0
+        while True:
+            time.sleep(5)
+            with self.lock:
+                if self.finished:
+                    return
+                if self.total and self.total < TRANSFER_MIN_BYTES:
+                    continue
+                if not self.done_bytes and not self.total:
+                    continue
+                idle = time.monotonic() - self.t_last
+                if idle >= TRANSFER_STALL_S and idle - warned_at >= TRANSFER_STALL_S:
+                    warned_at = idle
+                    pct = (f"{min(100.0 * self.done_bytes / self.total, 99.0):.0f}% "
+                           if self.total else "")
+                    self._say(f"NO DATA for {fmt_duration(idle)} — stuck at {pct}"
+                              f"({self.done_bytes / 1024**2:.0f} MB)")
+                    log("DIAGNOSIS", f"STALL — {self.label}: no chunk for "
+                                     f"{idle:.0f}s at {self.done_bytes} bytes")
+                elif idle < TRANSFER_STALL_S:
+                    warned_at = 0.0
+
+
+def install_transfer_progress() -> None:
+    """
+    SuperNode: wrap the per-chunk pull/push between this node and the SuperLink
+    (flwr.supernode.start_client_internal) with TransferProgress. Download size
+    comes from the last upload this node made, or before the first one from the
+    model size the ClientApp writes at join ($FL_TRANSFER_HINT).
+    """
+    import flwr.supernode.start_client_internal as sci
+
+    hint_path = os.environ.get("FL_TRANSFER_HINT", "")
+    last = {"bytes": 0}
+
+    def expected_download() -> int:
+        if last["bytes"]:
+            return last["bytes"]
+        try:
+            return int(Path(hint_path).read_text().strip())
+        except Exception:
+            return 0
+
+    orig_pull = sci.pull_objects
+    orig_push = sci.push_object_contents_from_iterable
+
+    def pull_objects(object_ids, pull_object_fn, *a, **kw):
+        tr = TransferProgress("download from server", expected_download(), exact=False)
+
+        def fn(object_id):
+            data = pull_object_fn(object_id)
+            tr.add(len(data))
+            return data
+        try:
+            out = orig_pull(object_ids, fn, *a, **kw)
+        except BaseException as exc:
+            tr.fail(exc)
+            raise
+        tr.done()
+        return out
+
+    def push_object_contents_from_iterable(object_contents, push_object_fn, *a, **kw):
+        items = list(object_contents)   # references into the object store, no copy
+        total = sum(len(c) for _, c in items)
+        if total >= TRANSFER_MIN_BYTES:
+            last["bytes"] = total       # the server sends back weights of this size
+        tr = TransferProgress("upload to server", total, exact=True)
+
+        def fn(object_id, content):
+            push_object_fn(object_id, content)
+            tr.add(len(content))
+        try:
+            orig_push(items, fn, *a, **kw)
+        except BaseException as exc:
+            tr.fail(exc)
+            raise
+        tr.done()
+
+    sci.pull_objects = pull_objects
+    sci.push_object_contents_from_iterable = push_object_contents_from_iterable
+
+
+def _varint(b: bytes, i: int):
+    v = shift = 0
+    while True:
+        c = b[i]
+        i += 1
+        v |= (c & 0x7F) << shift
+        if not c & 0x80:
+            return v, i
+        shift += 7
+
+
+def node_id_from_request_head(b: bytes):
+    """
+    node_id of a Fleet Pull/PushObjectRequest from the first bytes of its body:
+    field 1 is `node` (Node{node_id=1}) and Flower serialises deterministically,
+    so it comes first. Returns None if more bytes are needed or it is not there.
+    """
+    try:
+        if not b or b[0] != 0x0A:
+            return None
+        ln, i = _varint(b, 1)
+        sub = b[i:i + ln]
+        if len(sub) < ln or not sub or sub[0] != 0x08:
+            return None
+        return _varint(sub, 1)[0]
+    except IndexError:
+        return None
+
+
+class TransferCounter(threading.Thread):
+    """
+    SuperLink: cumulative chunk bytes per SuperNode — "down" = pulled by the
+    site, "up" = pushed by the site — written every 0.5 s to a small JSON file
+    ($FL_TRANSFER_STATS) that the ServerApp reads to print per-site progress.
+    """
+
+    def __init__(self, path):
+        super().__init__(name="fl-transfer-stats", daemon=True)
+        self.path = Path(path)
+        self.lock = threading.Lock()
+        self.counts = {}
+
+    def add(self, node_id, key: str, n: int) -> None:
+        if not n:
+            return
+        with self.lock:
+            c = self.counts.setdefault(str(node_id), {"down": 0, "up": 0})
+            c[key] += n
+
+    def run(self):
+        tmp = self.path.with_suffix(".tmp")
+        while True:
+            with self.lock:
+                data = {"t": time.time(), "nodes": {k: dict(v) for k, v in
+                                                    self.counts.items()}}
+            try:
+                tmp.write_text(json.dumps(data))
+                os.replace(tmp, self.path)
+            except OSError:
+                pass
+            time.sleep(0.5)
 
 
 # ---------------------------------------------------------------- entry point

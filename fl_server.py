@@ -35,6 +35,7 @@ import logging
 import os
 import platform
 import sys
+import threading
 import time
 import traceback
 from collections import OrderedDict
@@ -592,6 +593,148 @@ class Aggregator:
 
 # ---------------------------------------------------------------- federation
 
+TRANSFER_MIN_BYTES = 20 * 1024**2   # join / finish messages print no progress
+TRANSFER_STEP_PCT = 10
+
+
+def _bar(pct, width=20):
+    n = max(0, min(width, int(round(pct / 100 * width))))
+    return "[" + "#" * n + "." * (width - n) + "]"
+
+
+def _dur(s):
+    s = int(max(0, s))
+    return f"{s // 60}m{s % 60:02d}s" if s >= 60 else f"{s}s"
+
+
+def payload_bytes(content: RecordDict) -> int:
+    return sum(len(a.data) for rec in content.array_records.values()
+               for a in rec.values())
+
+
+class TransferWatch:
+    """
+    Per-site download / upload progress of one exchange, from the chunk byte
+    counts the SuperLink writes to $FL_TRANSFER_STATS (run_server.py). Logs a
+    line at every 10 % each way; silent if the file is not there. Polls from
+    its own thread: Grid.push_messages / pull_messages block the exchange loop
+    for as long as the weights take to move.
+    """
+
+    def __init__(self, fed, rnd, phase, sites, contents, replied):
+        self.fed, self.tag = fed, f"round {rnd} {phase}"
+        self.replied = replied          # the exchange's replies dict (read only)
+        self.lock = threading.Lock()
+        self.stop_evt = threading.Event()
+        self.path = os.environ.get("FL_TRANSFER_STATS")
+        self.size = {s: payload_bytes(contents[s]) for s in sites}
+        self.sites = [s for s in sites if self.size[s] >= TRANSFER_MIN_BYTES]
+        if not self.path or not self.sites:
+            self.sites = []
+            return
+        # baseline: a snapshot written after now, so the tail of the previous
+        # exchange's upload is not counted as this one's
+        t_start, snap = time.time(), {}
+        for _ in range(20):
+            snap = self._read()
+            if snap.get("t", 0) >= t_start:
+                break
+            time.sleep(0.25)
+        nodes = snap.get("nodes", {})
+        self.base = {s: dict(nodes.get(str(fed.node_of[s]), {})) for s in self.sites}
+        self.next = {s: {"down": TRANSFER_STEP_PCT, "up": TRANSFER_STEP_PCT}
+                     for s in self.sites}
+        now = time.time()
+        # t_zero: last time a direction had moved nothing (≈ its start);
+        # t_move: last time its byte count grew (≈ its end)
+        self.t_zero = {s: {"down": now, "up": now} for s in self.sites}
+        self.t_move = {s: {"down": now, "up": now} for s in self.sites}
+        self.prev = {s: {"down": 0, "up": 0} for s in self.sites}
+        self.closed = {s: set() for s in self.sites}
+
+    def _read(self):
+        try:
+            with open(self.path) as f:
+                return json.load(f)
+        except (OSError, ValueError):
+            return {}
+
+    def _line(self, site, way, sent, pct, final=False):
+        total = self.size[site]
+        verb = "download" if way == "down" else "upload"
+        end = self.t_move[site][way] if final else time.time()
+        el = max(end - self.t_zero[site][way], 1.0)
+        rate = sent / el
+        if final:
+            tail = f"{sent / 1024**2:.0f} MB in {_dur(el)} ({rate / 1024**2:.1f} MB/s)"
+        else:
+            eta = (total - sent) / max(rate, 1)
+            tail = (f"{sent / 1024**2:.0f}/{total / 1024**2:.0f} MB  "
+                    f"{rate / 1024**2:.1f} MB/s  ETA {_dur(eta)}")
+        log(f"{self.tag}: {self.fed.name(site)} {verb:<8} {_bar(pct)} {pct:3.0f}%  {tail}")
+
+    def _close(self, site, way, sent):
+        if way not in self.closed[site]:
+            self.closed[site].add(way)
+            if sent >= TRANSFER_MIN_BYTES:   # e.g. evaluate replies carry no weights
+                self._line(site, way, sent, 100, final=True)
+
+    def __enter__(self):
+        if self.sites:
+            threading.Thread(target=self._poll, name="transfer-progress",
+                             daemon=True).start()
+        return self
+
+    def __exit__(self, *exc):
+        self.stop_evt.set()
+        try:
+            self.update()   # final lines for the replies that just arrived
+        except Exception:
+            pass
+
+    def _poll(self):
+        while not self.stop_evt.wait(1.0):
+            try:
+                self.update()
+            except Exception:   # progress lines must never break the round
+                pass
+
+    def update(self):
+        if not self.sites:
+            return
+        with self.lock:
+            self._update(set(self.replied))
+
+    def _update(self, replied):
+        nodes = self._read().get("nodes", {})
+        for s in self.sites:
+            cur = nodes.get(str(self.fed.node_of[s]), {})
+            b = self.base[s]
+            moved = {w: cur.get(w, 0) - b.get(w, 0) for w in ("down", "up")}
+            now = time.time()
+            for w in ("down", "up"):
+                if moved[w] <= 0:
+                    self.t_zero[s][w] = now
+                elif moved[w] > self.prev[s][w]:
+                    self.t_move[s][w] = now
+                self.prev[s][w] = moved[w]
+            if (moved["down"] >= self.size[s] or moved["up"] > 0
+                    or s in replied):              # site has all of the download
+                self._close(s, "down", moved["down"])
+            if s in replied or moved["up"] >= self.size[s]:
+                self._close(s, "up", moved["up"])
+            if s in replied:
+                continue
+            for w in ("down", "up"):
+                if w in self.closed[s] or moved[w] <= 0:
+                    continue
+                pct = min(100.0 * moved[w] / self.size[s], 99.0)
+                if pct >= self.next[s][w]:
+                    while self.next[s][w] <= pct:
+                        self.next[s][w] += TRANSFER_STEP_PCT
+                    self._line(s, w, moved[w], pct)
+
+
 class Federation:
     """
     Talks to the sites through the Flower Grid: join, debug round, rounds,
@@ -675,6 +818,11 @@ class Federation:
                     message_type=message_type, group_id=f"{phase} {rnd}", ttl=timeout)
             for s in sites
         ]
+        replies, took = {}, {}
+        with TransferWatch(self, rnd, phase, sites, contents, replies):
+            return self._exchange(rnd, phase, sites, msgs, replies, took, timeout)
+
+    def _exchange(self, rnd, phase, sites, msgs, replies, took, timeout):
         t0 = time.time()
         ids = list(self.grid.push_messages(msgs))
         site_of_msg = dict(zip(ids, sites))
@@ -683,7 +831,6 @@ class Federation:
             log(f"round {rnd} {phase}: handing the messages to the SuperLink took "
                 f"{t_pushed - t0:.1f}s")
 
-        replies, took = {}, {}
         deadline = t0 + timeout
         last_note = t0
         while len(replies) < len(ids):

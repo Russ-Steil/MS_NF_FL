@@ -52,6 +52,12 @@ def main():
     })
     watch = fl_debug.PeerWatch()
     watch.start()
+    # per-site chunk byte counts; the ServerApp (a child process, inherits the
+    # environment) reads them to print download/upload progress for each site
+    stats = Path(args.log_dir).resolve() / ".transfer_stats.json"
+    os.environ["FL_TRANSFER_STATS"] = str(stats)
+    counter = fl_debug.TransferCounter(stats)
+    counter.start()
 
     import importlib
     superlink_main = importlib.import_module("flwr.superlink.main")
@@ -62,7 +68,8 @@ def main():
 
     def create_app_guarded(*a, **kw):
         fastapi_app = create_app(*a, **kw)
-        fastapi_app.add_middleware(fl_debug.FleetGuardMiddleware, watch=watch)
+        fastapi_app.add_middleware(fl_debug.FleetGuardMiddleware, watch=watch,
+                                   counter=counter)
         return fastapi_app
 
     superlink_main.create_app = create_app_guarded

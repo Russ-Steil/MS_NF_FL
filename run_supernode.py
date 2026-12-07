@@ -107,6 +107,12 @@ def main():
         "trial_tag": args.trial_tag, "gpu_index": args.gpu_index,
     })
     fl_debug.NetworkProbe(host, port, args.ca_cert).start()
+    # % progress of every weight download/upload; the ClientApp (a child
+    # process) writes the model size here at join so the first download has a total
+    hint = log_dir / f".{args.site}_weights_bytes_{os.getpid()}"
+    hint.unlink(missing_ok=True)
+    os.environ["FL_TRANSFER_HINT"] = str(hint)
+    fl_debug.install_transfer_progress()
 
     node_config = {
         "site": toml_str(args.site),
@@ -164,6 +170,7 @@ def main():
             fl_debug.log("EXIT", "the SuperNode stopped WITHOUT the server ending "
                                  "the run — the reason is in the DIAGNOSIS / CRASH "
                                  "/ SIGNAL lines just above")
+        hint.unlink(missing_ok=True)
         fl_debug.log("EXIT", f"SuperNode stopped (exit code {code})")
         raise SystemExit(code)
 

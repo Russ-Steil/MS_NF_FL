@@ -1,0 +1,193 @@
+==========================================================================
+ UniPD setup — federated MS classifier (Flower 1.45, branch "flwr")
+==========================================================================
+
+What changed since the last version
+-----------------------------------
+- Flower 1.45 instead of the hand-written HTTPS client. Still outbound only:
+  the node dials 140.226.4.75:9092, nothing inbound is needed.
+- uv instead of pip/pyenv: one command installs the exact versions UCD uses.
+- Every run writes a connection log, logs/connection_unipd_<date>.txt. If
+  anything drops, SEND US THIS FILE — it records why.
+- Before training, the 1.2 GB RETFound weights go back and forth 5 times as a
+  test. A bad link fails there in a few minutes, not halfway through training.
+
+
+--------------------------------------------------------------------------
+ 1. ONE-TIME SETUP  (on the LOGIN node — it needs internet)
+--------------------------------------------------------------------------
+
+  # install uv (goes to ~/.local/bin)
+  curl -LsSf https://astral.sh/uv/install.sh | sh
+  source ~/.bashrc                      # or open a new shell
+  uv --version
+
+  # get the code
+  git clone https://github.com/Russ-Steil/MS_NF_FL.git
+  cd MS_NF_FL
+  git checkout flwr
+
+  # install everything (Python 3.11, flwr 1.45, torch, timm ...) into .venv/
+  uv sync --frozen
+
+  Notes:
+  * The repo, ~/.local/share/uv (uv's Python) and .venv/ must be on a
+    filesystem the GPU compute nodes can also see. If $HOME is small, set
+    `export UV_CACHE_DIR=/somewhere/big/uv-cache` before `uv sync` (the
+    download is several GB).
+  * torch is the CUDA 13 build. Check the GPU driver on a compute node:
+      nvidia-smi           -> "CUDA Version" must be 13.0 or higher
+    Then test it from a compute node:
+      uv run --frozen python -c "import torch; print(torch.cuda.is_available())"
+    It must print True.
+
+
+--------------------------------------------------------------------------
+ 2. CHECK THE CONNECTION TO UCD  (from a COMPUTE node, where training runs)
+--------------------------------------------------------------------------
+
+  Only works while UCD has the server running — ask Russ to start it.
+
+  cd MS_NF_FL
+  curl --cacert certs/ca.crt https://140.226.4.75:9092/health
+      -> should answer at once (HTTP 200, may print nothing)
+
+  openssl s_client -connect 140.226.4.75:9092 -CAfile certs/ca.crt </dev/null \
+      | grep -E "Verify return|Protocol"
+      -> "Verify return code: 0 (ok)"
+
+  If curl hangs for ~2 min and times out    -> a firewall DROPs port 9092
+  If it fails at once "No route to host"    -> a firewall REJECTs it
+  If it fails at once "Connection refused"  -> the UCD server is not running
+  Ask your IT for OUTBOUND TCP 9092 to 140.226.4.75 from the compute nodes.
+
+
+--------------------------------------------------------------------------
+ 3. IMAGE CACHE  (skip if your cache already exists)
+--------------------------------------------------------------------------
+
+  The UniPD cache MUST be built with the crop (the client refuses one without):
+
+  uv run --frozen python cache_images.py \
+      --site unipd \
+      --data-path /data/giacomo/Hereditary_MS/data/MS_cohort_non_MS_ctrls \
+      --cache-path /path/to/unipd_512_cache \
+      --image-size 512 --workers 16
+
+  (see cache_images_unipd.sh)
+
+
+--------------------------------------------------------------------------
+ 4. EDIT run_unipd_client.sh  (once)
+--------------------------------------------------------------------------
+
+  Set these four lines to your real paths:
+    --data-path     folder with train/ and val/ (class sub-folders inside)
+    --cache-path    the cache from step 3
+    --weights-path  your copy of retfound_oct.safetensors (it is only used to
+                    check you have the same file as UCD)
+    --save-path     where the final model (~1.2 GB) is saved at the end
+
+  Leave --server 140.226.4.75:9092, --ca-cert certs/ca.crt, --site unipd and
+  the FL_TOKEN as they are. Set --trial-tag to the one Russ gives you.
+
+
+--------------------------------------------------------------------------
+ 5. SLURM JOB FILE
+--------------------------------------------------------------------------
+
+  IMPORTANT: the old avvia_FL.job had "SBATCH ..." lines WITHOUT the "#".
+  SLURM ignores those, so the job ran with the partition's default memory
+  and time limits — a likely reason the old runs died partway.
+  Every line must start with "#SBATCH".
+
+  Save as MS_NF_FL/avvia_FL.job:
+
+  ---------------------------------------------------------------- 8< ----
+  #!/bin/bash
+  #SBATCH --partition=brains
+  #SBATCH --job-name=ms_fl_unipd
+  #SBATCH --gres=gpu:1
+  #SBATCH --exclusive
+  #SBATCH --mem=32G
+  #SBATCH --cpus-per-task=8
+  #SBATCH --time=3-00:00:00
+  #SBATCH --output=slurm_ms_fl_%j.out
+
+  cd /path/to/MS_NF_FL                       # <-- your clone
+  export PATH="$HOME/.local/bin:$PATH"
+  nvidia-smi                                 # recorded in the .out file
+  bash run_unipd_client.sh
+  ---------------------------------------------------------------- 8< ----
+
+  * --time: a full 300-round run takes days. Make it longer than the run, or
+    the maximum your partition allows (check: sinfo -o "%P %l").
+  * --gres=gpu:1 + --exclusive: the November run died because FIVE other
+    processes were sharing your 16 GB GPU and it ran out of memory. The GPU
+    must be ours alone. If --exclusive is not allowed on "brains", ask your
+    admin how to get a GPU that is not shared.
+  * --mem=32G: each weight exchange holds several copies of the 1.2 GB model
+    in RAM. Do not go below 24G.
+
+  Submit (from inside MS_NF_FL):
+    sbatch avvia_FL.job
+
+
+--------------------------------------------------------------------------
+ 6. EACH RUN
+--------------------------------------------------------------------------
+
+  1. Russ starts the server at UCD (./run_trial.sh).
+  2. You: sbatch avvia_FL.job   (before or after the server — either works)
+  3. Follow it:
+       tail -f slurm_ms_fl_<jobid>.out
+       tail -f logs/connection_unipd_*.txt
+  4. Expected sequence:
+       "SuperNode ID: ..."                      connected
+       "join message received" ... "joining"    model built and checked
+       "[transfer] download from server [###...] 30% ..."
+                                                weights arriving (every 10 %)
+       "debug trip 1/5 ... sha256 OK"  (x5)     transfer test passed
+       "round 1 ... Epoch 1/10" ...             training
+  5. At the end the job exits by itself: exit code 0 = finished, 1 = the
+     server aborted the run (the reason is in the log).
+
+  Do not run it in a plain SSH terminal outside SLURM without tmux/screen.
+
+
+--------------------------------------------------------------------------
+ 7. IF IT DROPS — SEND RUSS THESE
+--------------------------------------------------------------------------
+
+  1. logs/connection_unipd_<date>.txt          (the most important one)
+  2. slurm_ms_fl_<jobid>.out
+  3. Output of:
+       sacct -j <jobid> -o JobID,State,ExitCode,MaxRSS,Elapsed,Timelimit
+  4. If the job was simply gone: the NEXT run's connection log starts with
+     a [PREVIOUS] line saying whether the last one was killed (OOM / SLURM).
+
+  Quick self-check in the connection log (search for these tags):
+    [DIAGNOSIS] TIMEOUT       firewall dropping traffic (or network down)
+    [DIAGNOSIS] UNREACHABLE   firewall rejecting traffic
+    [DIAGNOSIS] RESET         connection cut mid-transfer (firewall / NAT)
+    [DIAGNOSIS] REFUSED       UCD server not running
+    [transfer] ... NO DATA    a weight transfer stopped moving (stall)
+    [SIGNAL] SIGTERM          SLURM stopped the job (scancel / time limit)
+    [WARNING] memory above 90%  about to be OOM-killed
+    CUDA out of memory        GPU shared / too small -> see step 5
+    sacct State=TIMEOUT       --time too short
+    sacct State=OUT_OF_MEMORY --mem too small
+
+
+--------------------------------------------------------------------------
+ 8. UPDATING THE CODE LATER
+--------------------------------------------------------------------------
+
+  cd MS_NF_FL
+  git pull
+  uv sync --frozen        # only changes anything if the versions changed
+
+  (The training code itself is sent by the UCD server at the start of every
+  run, so both sites always run the same code. The pull mainly updates the
+  launcher scripts and the package versions.)
+==========================================================================

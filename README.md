@@ -356,6 +356,7 @@ the server printed `went OFFLINE`:
 | `[PREVIOUS]` | At startup: whether the previous log for this role ended without an exit record — i.e. that process was SIGKILLed |
 | `[GUARD]` | Server only: non-loopback requests to anything but the Fleet API, refused |
 | `[console]` | Everything printed by the process and its children (training progress, Flower INFO) |
+| `[transfer]` | Sites only: % progress of every weight download/upload (every 10 %, with MB/s and ETA), `NO DATA for …` if no chunk moves for 60 s, and the total time. The server terminal shows the same per site (`University of Padova download [####......] 40% …`), counted by the SuperLink chunk by chunk |
 
 What the diagnoses mean:
 
