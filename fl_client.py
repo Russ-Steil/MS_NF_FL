@@ -57,7 +57,7 @@ from model import RETFOUND_INPUT_HW, build_model, encoder_fingerprint
 from my_datasets import (UCD_Dataset, UniPD_Dataset, CachedOCTDataset,
                          get_cached_train_transform, get_cached_val_transform,
                          get_train_transform, get_val_transform,
-                         read_cache_manifest)
+                         read_cache_manifest, FlipTestDataset)
 from train import evaluate, safe_auc, train
 
 DATASETS = {"unipd": UniPD_Dataset, "ucd": UCD_Dataset}
@@ -196,6 +196,7 @@ def _spec_from(config):
         "finetune": bool(config.get("finetune", True)),
         "input_hw": list(config["input_hw"]) if "input_hw" in config else None,
         "manifest": json.loads(config["manifest"]) if "manifest" in config else None,
+        "flip_test": bool(config.get("flip_test", False)),
         "encoder_fingerprint": (float(config["encoder_fingerprint"])
                                 if "encoder_fingerprint" in config else None),
     }
@@ -303,6 +304,13 @@ class OCTClient:
         # resize goes in the transform. The cache itself is untouched.
         self.input_hw = tuple(input_hw) if self.backbone == "retfound" else None
         self._set_input_hw(self.input_hw)
+
+        if spec.get("flip_test") and not isinstance(self.train_ds, FlipTestDataset):
+            self.train_ds = FlipTestDataset(self.train_ds)
+            self.val_ds = FlipTestDataset(self.val_ds)
+            print(f"[client:{self.dataset_name}] FLIP TEST: MS/control labels "
+                  f"ignored — predicting vertically flipped (1) vs not (0)",
+                  flush=True)
 
     def _set_input_hw(self, input_hw):
         if input_hw is None:

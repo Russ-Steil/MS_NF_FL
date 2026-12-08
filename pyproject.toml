@@ -110,6 +110,13 @@ heartbeat-timeout-s = 300
 # server -> site -> server, SHA-256 checked both ways and timed. A broken link
 # fails here, with a named reason, instead of halfway through training.
 debug-round-trips = 5
+# Sanity check of the training pipeline: every site ignores its MS/control
+# labels, flips every other image vertically and the model learns flipped (1)
+# vs not flipped (0) — it should reach val AUC near 1 within a few rounds.
+# Runs flip-test-rounds rounds instead of num-server-rounds; results go to
+# results/<trial-tag>_fliptest/ (unless the tag already says "flip").
+flip-test = false
+flip-test-rounds = 5
 
 # ---- sites ----
 # The token is passed by each site's launcher (FL_TOKEN) and checked at join.

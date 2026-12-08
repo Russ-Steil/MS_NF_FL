@@ -55,4 +55,5 @@ uv run --frozen flwr run . ms-fl --stream --run-config 'backbone="retfound"
   save-round-weights=true
   save-round-weights-every=20
   debug-round-trips=0
-  trial-tag="nonretina_matched_10122026"'
+  flip-test=true
+  trial-tag="12082026_flipped_test"'

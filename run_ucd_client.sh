@@ -25,6 +25,6 @@ FL_TOKEN=158a6bef3ec90e23620d9d5bb3fd0a3f uv run --frozen python run_supernode.p
   --cache-path /data/russ/MS_NF_FL/ucd_512_nonretina_matched_cache \
   --server 127.0.0.1:9092 \
   --ca-cert certs/ca.crt \
-  --trial-tag nonretina_matched_10122026 \
+  --trial-tag 12082026_flipped_test \
   --weights-path /data/russ/weights/retfound_oct.safetensors \
   --gpu-index 0

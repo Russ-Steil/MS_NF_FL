@@ -107,6 +107,34 @@ class CachedOCTDataset(datasets.DatasetFolder):
         print(f"Cached dataset loaded: {len(self)} tensors, classes: {self.class_to_idx}")
 
 
+class FlipTestDataset(Dataset):
+    """
+    Debug task (run-config flip-test = true): the site's MS/control labels are
+    ignored and every other image is flipped vertically; label 1 = flipped,
+    0 = not flipped. The model can only learn this if training works end to end.
+    Flipping by index keeps the classes 50/50 (within each original class too,
+    as ImageFolder lists files class by class) and fixed, so the val subset is
+    the same images with the same labels every round.
+    """
+
+    classes = ["not_flipped", "flipped"]
+    class_to_idx = {"not_flipped": 0, "flipped": 1}
+
+    def __init__(self, base):
+        self.base = base
+        self.targets = [i % 2 for i in range(len(base))]
+
+    def __len__(self):
+        return len(self.base)
+
+    def __getitem__(self, i):
+        img, _ = self.base[i]
+        flipped = i % 2
+        if flipped:
+            img = torch.flip(img, dims=[-2])   # upside down (H axis)
+        return img, flipped
+
+
 def read_cache_manifest(cache_path):
     """Returns the manifest dict, or raises if the cache is missing or incomplete."""
     path = Path(cache_path) / "manifest.json"

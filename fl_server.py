@@ -1100,6 +1100,13 @@ def main(grid: Grid, context: Context) -> None:
     hb_timeout = float(rc.get("heartbeat-timeout-s", DEFAULT_HEARTBEAT_TIMEOUT_S))
     debug_trips = int(rc.get("debug-round-trips", 5))
 
+    # debug: predict vertically flipped vs not instead of MS vs control
+    flip_test = as_bool(rc.get("flip-test", False), "flip-test")
+    if flip_test:
+        num_rounds = int(rc.get("flip-test-rounds", 5))
+        if "flip" not in trial_tag.lower():   # never mixes with the real results
+            trial_tag = f"{trial_tag}_fliptest"
+
     if backbone == "retfound":
         # Clients are overwritten with the server's global weights before their
         # first gradient step, so the server's copy is the only one that seeds
@@ -1143,6 +1150,9 @@ def main(grid: Grid, context: Context) -> None:
     if os.environ.get("FL_DEBUG_LOG"):
         log(f"connection log {os.environ['FL_DEBUG_LOG']}")
     log("=" * 60)
+    if flip_test:
+        event(f"FLIP TEST: sites ignore MS/control and classify vertically flipped "
+              f"(1) vs not (0) — {num_rounds} rounds", CYAN)
     log(f"trial={trial_tag} backbone={backbone} lr={lr} wd={weight_decay} "
         f"epochs={local_epochs} bs={batch_size} rounds={num_rounds} "
         f"min_nodes={min_nodes}")
@@ -1189,6 +1199,7 @@ def main(grid: Grid, context: Context) -> None:
         "manifest": json.dumps(manifest),
         "num_rounds": num_rounds,
         "trial_tag": trial_tag,
+        "flip_test": flip_test,
     }
     if model_spec.get("input_hw"):
         spec_config["input_hw"] = [int(x) for x in model_spec["input_hw"]]
