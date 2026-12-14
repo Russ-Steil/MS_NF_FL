@@ -65,14 +65,14 @@ serverapp="fl_server:app"
 clientapp="fl_client:app"
 
 [tool.flwr.app.config]
-num-server-rounds = 300
+num-server-rounds = 60
 min-nodes = 2
 # lr / weight-decay apply to the resnet backbone (SGD + momentum)
 lr = 0.0005
 weight-decay = 0.0001
 local-epochs = 10
 batch-size = 4
-trial-tag = "nonretina_matched_10122026"
+trial-tag = "14122026_flwr_final_test_resnet"
 # true saves every client's upload and the aggregated server weights each round
 # to results/<trial-tag>/round_weights/ — (sites + 1) x rounds files, plus the
 # round 0 initial model. Large for retfound (~1.2 GB each). Plot them with

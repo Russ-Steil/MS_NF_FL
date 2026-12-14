@@ -47,13 +47,10 @@ until grep -q "Application startup complete" logs/superlink_console.txt 2>/dev/n
 done
 echo "SuperLink up — start the sites (run_ucd_client.sh / run_unipd_client.sh) if they are not running yet"
 
-uv run --frozen flwr run . ms-fl --stream --run-config 'backbone="retfound"
-  retfound-weights="/data/russ/weights/retfound_oct.safetensors"
-  retfound-lr=0.001
-  batch-size=1
+uv run --frozen flwr run . ms-fl --stream --run-config 'backbone="resnet"
   local-epochs=10
   save-round-weights=true
-  save-round-weights-every=20
+  save-round-weights-every=5
   debug-round-trips=0
-  flip-test=true
-  trial-tag="12082026_flipped_test"'
+  flip-test=false
+  trial-tag="14122026_flwr_final_test_resnet"'

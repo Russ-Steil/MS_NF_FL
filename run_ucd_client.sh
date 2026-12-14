@@ -21,10 +21,10 @@ cd "$(dirname "$0")"
 
 FL_TOKEN=158a6bef3ec90e23620d9d5bb3fd0a3f uv run --frozen python run_supernode.py \
   --site ucd \
-  --data-path /data/russ/MS_NF_FL/symlinks/nonretina_ms_matched \
-  --cache-path /data/russ/MS_NF_FL/ucd_512_nonretina_matched_cache \
+  --data-path /data/giacomo/Hereditary_MS/data/MS_cohort_non_MS_ctrls \
+  --cache-path /data/giacomo/Hereditary_MS/data/MS_cohort_non_MS_ctrls/cache/ucd_512 \
   --server 127.0.0.1:9092 \
   --ca-cert certs/ca.crt \
-  --trial-tag 12082026_flipped_test \
+  --trial-tag 14122026_flwr_final_test_resnet \
   --weights-path /data/russ/weights/retfound_oct.safetensors \
   --gpu-index 0
