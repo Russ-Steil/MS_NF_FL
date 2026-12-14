@@ -754,7 +754,8 @@ def xor_params(params, key):
     """XOR every byte of every tensor with `key` (0-255). Self-inverse."""
     out = OrderedDict()
     for k, v in params.items():
-        a = np.ascontiguousarray(np.asarray(v))
+        a = np.asarray(v)
+        a = np.ascontiguousarray(a).reshape(a.shape)
         out[k] = (a.reshape(-1).view(np.uint8) ^ np.uint8(key)) \
             .view(a.dtype).reshape(a.shape)
     return out

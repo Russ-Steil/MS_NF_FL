@@ -58,10 +58,18 @@ def manifest_of(params) -> list:
     return out
 
 
+def _contiguous(v) -> np.ndarray:
+    """C-contiguous copy/view that keeps the shape. np.ascontiguousarray alone
+    returns ndim >= 1, which turns 0-d tensors (BatchNorm num_batches_tracked)
+    into shape [1] and breaks the manifest check."""
+    a = np.asarray(v)
+    return np.ascontiguousarray(a).reshape(a.shape)
+
+
 def to_record(params) -> ArrayRecord:
     """Ordered mapping name -> ndarray  ->  ArrayRecord (order preserved)."""
     return ArrayRecord(OrderedDict(
-        (str(k), Array(np.ascontiguousarray(np.asarray(v))))
+        (str(k), Array(_contiguous(v)))
         for k, v in params.items()
     ))
 
@@ -103,7 +111,7 @@ def digest(params) -> str:
     """
     h = hashlib.sha256()
     for k, v in params.items():
-        a = np.ascontiguousarray(np.asarray(v))
+        a = _contiguous(v)
         h.update(json.dumps([str(k), list(a.shape), str(a.dtype)]).encode())
         h.update(memoryview(a).cast("B"))
     return h.hexdigest()
